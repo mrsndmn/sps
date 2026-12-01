@@ -48,6 +48,7 @@ from training import (
     CheckpointManager,
     prepare_wandb_dir_from_config,
 )
+from training.checkpointing import pending_milestone_step
 from training.sampler import initial_sampler_offset
 from training.validation import collect_validation, validation_batches
 
