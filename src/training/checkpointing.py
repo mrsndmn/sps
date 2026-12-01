@@ -23,6 +23,15 @@ def pending_milestone_step(target_tokens, tokens_per_step, start_step):
     return (target_tokens + tokens_per_step - 1) // tokens_per_step
 
 
+def retain_milestone_checkpoint(source, out_dir, tokens):
+    """Keep the atomic rolling checkpoint when later rolling saves replace its inode."""
+    destination = Path(out_dir) / f"ckpt_tokens_{tokens}.pt"
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        pass
+
+
 def parse_checkpoint_tokens(path: str | os.PathLike[str]) -> int | None:
     """Return the token count encoded in a named checkpoint filename."""
     match = _CHECKPOINT_RE.match(Path(path).name)

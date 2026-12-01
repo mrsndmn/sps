@@ -48,7 +48,7 @@ from training import (
     CheckpointManager,
     prepare_wandb_dir_from_config,
 )
-from training.checkpointing import pending_milestone_step
+from training.checkpointing import pending_milestone_step, retain_milestone_checkpoint
 from training.sampler import initial_sampler_offset
 from training.validation import collect_validation, validation_batches
 
@@ -68,12 +68,26 @@ def main(cfg: DictConfig):
 
     started_at = time.perf_counter()
 
-    def record_metrics(event, **values):
+    def record_metrics(event, *, replace_milestone=False, **values):
         # Only rank zero calls this, after creating out_dir. Keep metrics even
         # when external W&B logging is disabled.
-        with open(os.path.join(out_dir, 'metrics.jsonl'), 'a') as handle:
-            handle.write(json.dumps(dict(event=event,
-                elapsed_seconds=time.perf_counter() - started_at, **values)) + '\n')
+        path = Path(out_dir) / "metrics.jsonl"
+        line = json.dumps(dict(event=event, elapsed_seconds=time.perf_counter() - started_at, **values)) + '\n'
+        if replace_milestone:
+            # A worker may have written this validation before crashing during checkpoint I/O.
+            tmp = path.with_suffix(".tmp")
+            with tmp.open("w") as dest:
+                if path.exists():
+                    with path.open() as source:
+                        for old_line in source:
+                            old = json.loads(old_line)
+                            if (old["event"], old["tokens"]) != (event, values["tokens"]):
+                                dest.write(old_line)
+                dest.write(line)
+            tmp.replace(path)
+        else:
+            with path.open("a") as handle:
+                handle.write(line)
 
     # DDP setup
     ddp = int(os.environ.get('RANK', -1)) != -1
@@ -206,6 +220,11 @@ def main(cfg: DictConfig):
                 if unexpected_keys:
                     print(f"   Unexpected keys: {unexpected_keys}")
 
+            target = cfg.get("comparison_tokens")
+            restored_tokens = checkpoint.get("tokens_seen", 0)
+            batch_tokens = cfg.training.global_batch_size * model.config.block_size
+            if master_process and target is not None and restored_tokens - batch_tokens < target <= restored_tokens:
+                retain_milestone_checkpoint(checkpoint_path, out_dir, restored_tokens)
             iter_num = checkpoint['iter_num']
             best_val_loss = checkpoint['best_val_loss']
             model_args = checkpoint_model_args
@@ -691,7 +710,7 @@ def main(cfg: DictConfig):
             tokens_seen = iter_num * tokens_per_iter
             val_nll = losses.get('val_token_nll', float("nan"))
             val_ppl = losses.get('val_token_ppl', float("nan"))
-            record_metrics('validation', tokens=tokens_seen, nll=float(val_nll),
+            record_metrics('validation', replace_milestone=at_comparison, tokens=tokens_seen, nll=float(val_nll),
                            seconds=eval_time)
             print(
                 f"eval | iter {iter_num:>6} | val nll: {val_nll:.4f} (ppl {val_ppl:.2f}) | "
@@ -735,9 +754,12 @@ def main(cfg: DictConfig):
                 sampler_samples_seen_per_rank=int(sampler_samples_seen_per_rank),
                 next_eval_tokens=next_eval_tokens,
             )
-            if should_save:
+            if at_comparison:
+                rolling = checkpoint_manager.save_checkpoint(**save_kwargs, is_rolling=True)
+                retain_milestone_checkpoint(rolling, out_dir, tokens_seen)
+            elif should_save:
                 checkpoint_manager.save_checkpoint(**save_kwargs, is_final=False, is_pre_decay=is_pre_decay)
-            if should_save_rolling:
+            if should_save_rolling and not at_comparison:
                 checkpoint_manager.save_checkpoint(**save_kwargs, is_rolling=True)
 
         if iter_num == 0 and cfg.training.eval_only:
