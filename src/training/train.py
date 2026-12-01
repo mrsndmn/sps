@@ -221,7 +221,7 @@ def main(cfg: DictConfig):
                     print(f"   Unexpected keys: {unexpected_keys}")
 
             target = cfg.get("comparison_tokens")
-            restored_tokens = checkpoint.get("tokens_seen", 0)
+            restored_tokens = checkpoint["last_save_tokens"] if target is not None else 0
             batch_tokens = cfg.training.global_batch_size * model.config.block_size
             if master_process and target is not None and restored_tokens - batch_tokens < target <= restored_tokens:
                 retain_milestone_checkpoint(checkpoint_path, out_dir, restored_tokens)
