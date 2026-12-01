@@ -5,6 +5,7 @@ from importlib import import_module
 from orchestration.suite_registry import WORKER_SCRIPTS
 
 FAMILIES = {
+    "standard-8k": "standard_8k:Standard8k",
     "paper-sps": "paper_reproduction:PaperSPS",
     **dict.fromkeys(WORKER_SCRIPTS, "shared"),
     "qwen3-base-long-ce": "base50",

@@ -246,7 +246,7 @@ def main(cfg: DictConfig):
     # Data loading
     data_dir = os.path.join(cfg.system.data_root, "data", cfg.data.dataset)
     train_bin_path = os.path.join(data_dir, "train.bin")
-    val_bin_path = os.path.join(data_dir, "val.bin")
+    val_bin_path = cfg.get("validation_file") or os.path.join(data_dir, "val.bin")
     if not os.path.exists(train_bin_path):
         raise FileNotFoundError(f"Missing train.bin at {train_bin_path}")
     if not os.path.exists(val_bin_path):
@@ -459,7 +459,8 @@ def main(cfg: DictConfig):
 
     # Evaluation function
     @torch.no_grad()
-    def estimate_loss():
+    def estimate_loss(length=None):
+        length = length or cfg.get("comparison_length") or block_size
         out = {}
         model.eval()
         for split in ['val']:
@@ -468,16 +469,16 @@ def main(cfg: DictConfig):
                 eval_batch_size = cfg.training.micro_batch_size * gradient_accumulation_steps
             if eval_batch_size <= 0 or eval_batch_size % cfg.training.micro_batch_size:
                 raise ValueError("Validation batch must contain whole microbatches")
-            eval_tokens_per_iter = eval_batch_size * block_size
+            eval_tokens_per_iter = eval_batch_size * length
             eval_iters = max(1, math.ceil(cfg.training.eval_total_tokens / eval_tokens_per_iter))
             local = []
             data = np.memmap(val_bin_path, dtype=np.uint16, mode='r')
-            batches = validation_batches(eval_iters, eval_batch_size, len(data) - block_size,
+            batches = validation_batches(eval_iters, eval_batch_size, len(data) - length,
                                          ddp_rank, eval_world)
             for k, ix in tqdm(batches, total=len(range(ddp_rank, eval_iters, eval_world)),
                               disable=not master_process):
-                X = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
-                Y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+                X = torch.stack([torch.from_numpy((data[i:i+length]).astype(np.int64)) for i in ix])
+                Y = torch.stack([torch.from_numpy((data[i+1:i+1+length]).astype(np.int64)) for i in ix])
                 if device_type == 'cuda':
                     X, Y = X.pin_memory().to(device, non_blocking=True), Y.pin_memory().to(device, non_blocking=True)
                 else:
@@ -675,7 +676,9 @@ def main(cfg: DictConfig):
 
         # Evaluate only on token schedule.
         tokens_seen = iter_num * tokens_per_iter
-        should_eval = tokens_seen >= next_eval_tokens
+        comparison_tokens = cfg.get("comparison_tokens")
+        at_comparison = comparison_tokens is not None and tokens_seen - tokens_per_iter < comparison_tokens <= tokens_seen
+        should_eval = tokens_seen >= next_eval_tokens or at_comparison
         if should_eval:
             while next_eval_tokens <= tokens_seen:
                 next_eval_tokens += eval_interval_tokens
@@ -709,6 +712,7 @@ def main(cfg: DictConfig):
         # rolling_save_every during the pre-decay phase (so a crash wastes less compute).
         tokens_seen = iter_num * tokens_per_iter
         should_save, is_pre_decay = checkpoint_manager.should_save(tokens_seen, iter_num)
+        should_save = should_save or (master_process and at_comparison)
         should_save_rolling = checkpoint_manager.should_save_rolling(tokens_seen, iter_num)
         if should_save or should_save_rolling:
             if isinstance(train_sampler, FixedRandomChunkDistributedSampler):
@@ -854,6 +858,11 @@ def main(cfg: DictConfig):
             if master_process or parallel_eval:
                 eval_start = time.perf_counter()
                 losses = estimate_loss()
+            if cfg.get("comparison_length") and (master_process or parallel_eval):
+                native_losses = estimate_loss(block_size)
+                if master_process:
+                    record_metrics('validation_native', tokens=tokens_seen, length=block_size,
+                                   nll=float(native_losses['val_token_nll']))
             if master_process:
                 print(f"Finished training after {iter_num:,} steps and {tokens_seen:,} tokens")
                 eval_time = time.perf_counter() - eval_start

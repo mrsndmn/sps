@@ -117,6 +117,10 @@ class RuntimeArgs:
     checkpoint_path: Optional[str] = None
     apply_checkpoint_model_args: Optional[bool] = None
 
+    comparison_length: Optional[int] = None
+    comparison_tokens: Optional[int] = None
+    validation_file: Optional[str] = None
+
 
 @dataclass
 class EvaluationArgs:
