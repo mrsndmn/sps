@@ -16,6 +16,13 @@ _CHECKPOINT_RE = re.compile(r"^ckpt_tokens_(\d+)(?:_(?:pre_decay|final))?\.pt$")
 ROLLING_CHECKPOINT_NAME = "ckpt.pt"
 
 
+def pending_milestone_step(target_tokens, tokens_per_step, start_step):
+    """A restored checkpoint already contains all milestones through its step."""
+    if target_tokens is None or target_tokens <= start_step * tokens_per_step:
+        return None
+    return (target_tokens + tokens_per_step - 1) // tokens_per_step
+
+
 def parse_checkpoint_tokens(path: str | os.PathLike[str]) -> int | None:
     """Return the token count encoded in a named checkpoint filename."""
     match = _CHECKPOINT_RE.match(Path(path).name)

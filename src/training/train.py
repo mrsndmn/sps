@@ -573,6 +573,7 @@ def main(cfg: DictConfig):
 
     # For storing validation metrics to log together with train metrics
     val_metrics = None
+    comparison_step = pending_milestone_step(cfg.get("comparison_tokens"), tokens_per_iter, iter_num)
     tokens_seen_start = iter_num * tokens_per_iter
     eval_interval_tokens = int(cfg.training.eval_interval_tokens)
     if next_eval_tokens is None:
@@ -676,8 +677,7 @@ def main(cfg: DictConfig):
 
         # Evaluate only on token schedule.
         tokens_seen = iter_num * tokens_per_iter
-        comparison_tokens = cfg.get("comparison_tokens")
-        at_comparison = comparison_tokens is not None and tokens_seen - tokens_per_iter < comparison_tokens <= tokens_seen
+        at_comparison = iter_num == comparison_step
         should_eval = tokens_seen >= next_eval_tokens or at_comparison
         if should_eval:
             while next_eval_tokens <= tokens_seen:
@@ -858,14 +858,16 @@ def main(cfg: DictConfig):
             if master_process or parallel_eval:
                 eval_start = time.perf_counter()
                 losses = estimate_loss()
+                eval_time = time.perf_counter() - eval_start
             if cfg.get("comparison_length") and (master_process or parallel_eval):
+                native_start = time.perf_counter()
                 native_losses = estimate_loss(block_size)
                 if master_process:
                     record_metrics('validation_native', tokens=tokens_seen, length=block_size,
-                                   nll=float(native_losses['val_token_nll']))
+                                   nll=float(native_losses['val_token_nll']),
+                                   seconds=time.perf_counter() - native_start)
             if master_process:
                 print(f"Finished training after {iter_num:,} steps and {tokens_seen:,} tokens")
-                eval_time = time.perf_counter() - eval_start
                 tokens_seen = iter_num * tokens_per_iter
                 val_nll_eval = losses.get('val_token_nll', float("nan"))
                 val_ppl_eval = losses.get('val_token_ppl', float("nan"))
