@@ -9,8 +9,8 @@ for the paper's main SPS models across the selected scales.
 
 ## Results
 
-S and M completed with final FineWeb-Edu validation NLLs of 2.84166 and
-2.61470, respectively. Both final checkpoints were published. XL is still training.
+All three runs published their final checkpoints. Final FineWeb-Edu validation
+NLL was 2.84166 for S, 2.61470 for M and 2.40944 for XL.
 
 The multinode XL probe completed and published its final checkpoint. Mean step
 time after warm-up was 6.43 s. Final validation took 46.16 s and reached an NLL
@@ -29,3 +29,4 @@ each scale and with the published small-model window ablation.
 - 2026-11-28 — Recorded the final S validation result.
 - 2026-11-28 — Recorded the multinode XL probe result.
 - 2026-12-01 — Recorded the final M validation result.
+- 2026-12-02 — Recorded the final XL validation result.
