@@ -1,5 +1,6 @@
 """Named recipes for the paper training, evaluation and generation commands."""
 
+from experiments.standard_8k import Standard8k
 from experiments.paper_models import LRun, MRun, PaperRun, XLRun, XSRun
 from experiments.paper_reproduction import PaperSPS, TrainSPS
 
@@ -618,6 +619,7 @@ experiment_configs = [
         ),
         window_size=64,
     ),
+    *(run.recipe for run in Standard8k.experiment_configs() if isinstance(run, TrainSPS)),
     *(run.recipe for run in PaperSPS.experiment_configs() if isinstance(run, TrainSPS)),
 ]
 

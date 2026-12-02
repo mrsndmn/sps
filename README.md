@@ -329,3 +329,21 @@ for part in part-1 part-2 part-3 part-4; do
 done
 python scripts/run_train_jobs.py --experiment paper-sps/data --phase prepare
 ```
+
+### Compute-matched Standard baselines
+
+List the Standard runs and preview an individual phase:
+
+```bash
+python scripts/run_train_jobs.py --list standard-8k
+python scripts/run_train_jobs.py --experiment standard-8k/part-1 --phase prepare --dry
+python scripts/run_train_jobs.py --experiment standard-8k/data --phase prepare --dry
+python scripts/run_train_jobs.py --experiment standard-8k/s-probe --phase probe --dry
+python scripts/run_train_jobs.py --experiment standard-8k/s --dry
+```
+
+Submit the listed parts, then the corpus merge after all parts finish. The
+short probes train fresh models and save final checkpoints in their own
+directories. Each full run requires a separate submission. The primary
+validation uses the published SPS validation file and context. Final
+validation also reports loss at the native Standard context.

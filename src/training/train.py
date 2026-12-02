@@ -48,6 +48,7 @@ from training import (
     CheckpointManager,
     prepare_wandb_dir_from_config,
 )
+from training.checkpointing import pending_milestone_step, retain_milestone_checkpoint
 from training.sampler import initial_sampler_offset
 from training.validation import collect_validation, validation_batches
 
@@ -67,12 +68,26 @@ def main(cfg: DictConfig):
 
     started_at = time.perf_counter()
 
-    def record_metrics(event, **values):
+    def record_metrics(event, *, replace_milestone=False, **values):
         # Only rank zero calls this, after creating out_dir. Keep metrics even
         # when external W&B logging is disabled.
-        with open(os.path.join(out_dir, 'metrics.jsonl'), 'a') as handle:
-            handle.write(json.dumps(dict(event=event,
-                elapsed_seconds=time.perf_counter() - started_at, **values)) + '\n')
+        path = Path(out_dir) / "metrics.jsonl"
+        line = json.dumps(dict(event=event, elapsed_seconds=time.perf_counter() - started_at, **values)) + '\n'
+        if replace_milestone:
+            # A worker may have written this validation before crashing during checkpoint I/O.
+            tmp = path.with_suffix(".tmp")
+            with tmp.open("w") as dest:
+                if path.exists():
+                    with path.open() as source:
+                        for old_line in source:
+                            old = json.loads(old_line)
+                            if (old["event"], old["tokens"]) != (event, values["tokens"]):
+                                dest.write(old_line)
+                dest.write(line)
+            tmp.replace(path)
+        else:
+            with path.open("a") as handle:
+                handle.write(line)
 
     # DDP setup
     ddp = int(os.environ.get('RANK', -1)) != -1
@@ -205,6 +220,11 @@ def main(cfg: DictConfig):
                 if unexpected_keys:
                     print(f"   Unexpected keys: {unexpected_keys}")
 
+            target = cfg.get("comparison_tokens")
+            restored_tokens = checkpoint["last_save_tokens"] if target is not None else 0
+            batch_tokens = cfg.training.global_batch_size * model.config.block_size
+            if master_process and target is not None and restored_tokens - batch_tokens < target <= restored_tokens:
+                retain_milestone_checkpoint(checkpoint_path, out_dir, restored_tokens)
             iter_num = checkpoint['iter_num']
             best_val_loss = checkpoint['best_val_loss']
             model_args = checkpoint_model_args
@@ -246,7 +266,7 @@ def main(cfg: DictConfig):
     # Data loading
     data_dir = os.path.join(cfg.system.data_root, "data", cfg.data.dataset)
     train_bin_path = os.path.join(data_dir, "train.bin")
-    val_bin_path = os.path.join(data_dir, "val.bin")
+    val_bin_path = cfg.get("validation_file") or os.path.join(data_dir, "val.bin")
     if not os.path.exists(train_bin_path):
         raise FileNotFoundError(f"Missing train.bin at {train_bin_path}")
     if not os.path.exists(val_bin_path):
@@ -459,7 +479,8 @@ def main(cfg: DictConfig):
 
     # Evaluation function
     @torch.no_grad()
-    def estimate_loss():
+    def estimate_loss(length=None):
+        length = length or cfg.get("comparison_length") or block_size
         out = {}
         model.eval()
         for split in ['val']:
@@ -468,16 +489,16 @@ def main(cfg: DictConfig):
                 eval_batch_size = cfg.training.micro_batch_size * gradient_accumulation_steps
             if eval_batch_size <= 0 or eval_batch_size % cfg.training.micro_batch_size:
                 raise ValueError("Validation batch must contain whole microbatches")
-            eval_tokens_per_iter = eval_batch_size * block_size
+            eval_tokens_per_iter = eval_batch_size * length
             eval_iters = max(1, math.ceil(cfg.training.eval_total_tokens / eval_tokens_per_iter))
             local = []
             data = np.memmap(val_bin_path, dtype=np.uint16, mode='r')
-            batches = validation_batches(eval_iters, eval_batch_size, len(data) - block_size,
+            batches = validation_batches(eval_iters, eval_batch_size, len(data) - length,
                                          ddp_rank, eval_world)
             for k, ix in tqdm(batches, total=len(range(ddp_rank, eval_iters, eval_world)),
                               disable=not master_process):
-                X = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
-                Y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+                X = torch.stack([torch.from_numpy((data[i:i+length]).astype(np.int64)) for i in ix])
+                Y = torch.stack([torch.from_numpy((data[i+1:i+1+length]).astype(np.int64)) for i in ix])
                 if device_type == 'cuda':
                     X, Y = X.pin_memory().to(device, non_blocking=True), Y.pin_memory().to(device, non_blocking=True)
                 else:
@@ -572,6 +593,7 @@ def main(cfg: DictConfig):
 
     # For storing validation metrics to log together with train metrics
     val_metrics = None
+    comparison_step = pending_milestone_step(cfg.get("comparison_tokens"), tokens_per_iter, iter_num)
     tokens_seen_start = iter_num * tokens_per_iter
     eval_interval_tokens = int(cfg.training.eval_interval_tokens)
     if next_eval_tokens is None:
@@ -675,7 +697,8 @@ def main(cfg: DictConfig):
 
         # Evaluate only on token schedule.
         tokens_seen = iter_num * tokens_per_iter
-        should_eval = tokens_seen >= next_eval_tokens
+        at_comparison = iter_num == comparison_step
+        should_eval = tokens_seen >= next_eval_tokens or at_comparison
         if should_eval:
             while next_eval_tokens <= tokens_seen:
                 next_eval_tokens += eval_interval_tokens
@@ -687,7 +710,7 @@ def main(cfg: DictConfig):
             tokens_seen = iter_num * tokens_per_iter
             val_nll = losses.get('val_token_nll', float("nan"))
             val_ppl = losses.get('val_token_ppl', float("nan"))
-            record_metrics('validation', tokens=tokens_seen, nll=float(val_nll),
+            record_metrics('validation', replace_milestone=at_comparison, tokens=tokens_seen, nll=float(val_nll),
                            seconds=eval_time)
             print(
                 f"eval | iter {iter_num:>6} | val nll: {val_nll:.4f} (ppl {val_ppl:.2f}) | "
@@ -709,6 +732,7 @@ def main(cfg: DictConfig):
         # rolling_save_every during the pre-decay phase (so a crash wastes less compute).
         tokens_seen = iter_num * tokens_per_iter
         should_save, is_pre_decay = checkpoint_manager.should_save(tokens_seen, iter_num)
+        should_save = should_save or (master_process and at_comparison)
         should_save_rolling = checkpoint_manager.should_save_rolling(tokens_seen, iter_num)
         if should_save or should_save_rolling:
             if isinstance(train_sampler, FixedRandomChunkDistributedSampler):
@@ -730,9 +754,12 @@ def main(cfg: DictConfig):
                 sampler_samples_seen_per_rank=int(sampler_samples_seen_per_rank),
                 next_eval_tokens=next_eval_tokens,
             )
-            if should_save:
+            if at_comparison:
+                rolling = checkpoint_manager.save_checkpoint(**save_kwargs, is_rolling=True)
+                retain_milestone_checkpoint(rolling, out_dir, tokens_seen)
+            elif should_save:
                 checkpoint_manager.save_checkpoint(**save_kwargs, is_final=False, is_pre_decay=is_pre_decay)
-            if should_save_rolling:
+            if should_save_rolling and not at_comparison:
                 checkpoint_manager.save_checkpoint(**save_kwargs, is_rolling=True)
 
         if iter_num == 0 and cfg.training.eval_only:
@@ -854,9 +881,16 @@ def main(cfg: DictConfig):
             if master_process or parallel_eval:
                 eval_start = time.perf_counter()
                 losses = estimate_loss()
+                eval_time = time.perf_counter() - eval_start
+            if cfg.get("comparison_length") and (master_process or parallel_eval):
+                native_start = time.perf_counter()
+                native_losses = estimate_loss(block_size)
+                if master_process:
+                    record_metrics('validation_native', tokens=tokens_seen, length=block_size,
+                                   nll=float(native_losses['val_token_nll']),
+                                   seconds=time.perf_counter() - native_start)
             if master_process:
                 print(f"Finished training after {iter_num:,} steps and {tokens_seen:,} tokens")
-                eval_time = time.perf_counter() - eval_start
                 tokens_seen = iter_num * tokens_per_iter
                 val_nll_eval = losses.get('val_token_nll', float("nan"))
                 val_ppl_eval = losses.get('val_token_ppl', float("nan"))

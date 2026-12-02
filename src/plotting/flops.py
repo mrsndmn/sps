@@ -68,7 +68,8 @@ def p_nonemb(n_layer: int, d_model: int) -> float:
     return n_layer * 13 * d_model**2
 
 
-def _forward_flops(n_layer: int, d_model: int, pass_mult: float, score_mult: float) -> float:
+def _forward_flops(n_layer: int, d_model: int, pass_mult: float, score_mult: float,
+                   *, context: int = T_CTX) -> float:
     """Forward FLOPs per real token, summing the named components above. `pass_mult` scales the
     parameter matmuls; `score_mult` scales the attention-score terms; the head is charged once."""
     d = d_model
@@ -78,9 +79,9 @@ def _forward_flops(n_layer: int, d_model: int, pass_mult: float, score_mult: flo
     attn_project = pass_mult * (2 * n_layer * d * d)        # c_proj  d -> d
     ff = pass_mult * (2 * n_layer * 3 * (d * 3 * d))        # SwiGLU gate+up+down @ 3d
     # (2) attention score -- QK-logits + softmax + attention-value reduction, per query
-    qk_logits = score_mult * (2 * n_layer * T_CTX * d)     # Q . K^T
-    softmax = score_mult * (3 * n_layer * n_head * T_CTX)
-    reduce = score_mult * (2 * n_layer * T_CTX * d)        # softmax . V
+    qk_logits = score_mult * (2 * n_layer * context * d)     # Q . K^T
+    softmax = score_mult * (3 * n_layer * n_head * context)
+    reduce = score_mult * (2 * n_layer * context * d)        # softmax . V
     # (3) LM head -- charged once (only real tokens predict)
     head = 2 * d * V_FLOP
     return attn_qkv + attn_project + ff + qk_logits + softmax + reduce + head

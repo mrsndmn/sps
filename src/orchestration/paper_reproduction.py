@@ -25,7 +25,7 @@ def check_data(dest, corpus, training_runs):
         recipe = run.recipe
         length = manifest["tokens"]["train"] - recipe.block_size
         offset = initial_sampler_offset(length, recipe.seed)
-        batch = defaults.global_batch_size
+        batch = getattr(recipe, "global_batch_size", defaults.global_batch_size)
         required = math.ceil(recipe.max_tokens / (batch * recipe.block_size)) * batch // run.num_gpus
         for rank in range(run.num_gpus):
             sampler = FixedRandomChunkDistributedSampler(
@@ -42,7 +42,10 @@ def check_data(dest, corpus, training_runs):
 def tokenized_parts(corpus):
     ready = [p for p in corpus.parts if p.output.is_dir()]
     missing = [p for p in corpus.parts if p not in ready]
-    if missing and (ready or any(RunDirectory(COMMON_ROOT, p.output).reservation.exists()
+    require_inputs = getattr(corpus, "require_prepared_inputs", False)
+    if require_inputs and not (corpus.prefix / "manifest.json").is_file():
+        raise RuntimeError(f"Missing prepared prefix: {corpus.prefix}")
+    if missing and (require_inputs or ready or any(RunDirectory(COMMON_ROOT, p.output).reservation.exists()
                                  for p in missing)):
         raise RuntimeError("Await the remaining tokenized parts: " + ", ".join(p.name for p in missing))
     return [(p.output, p.files) for p in ready]
@@ -54,7 +57,7 @@ def train_command(run, output):
         command += ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={run.num_gpus}"]
     command += ["scripts/train.py", "--recipe", run.recipe.name,
                 "--data_root", str(run.corpus.data_root), "--out_dir", str(output), "--wandb_log", "false"]
-    if isinstance(run, XLProbe):
+    if run.phase == "probe":
         command += ["--init_from", "scratch"]
     return command
 
@@ -103,10 +106,22 @@ def run_training(run, work):
                 report = summarize_probe(run, [json.loads(line) for line in stream])
             (work / "probe.json").write_text(json.dumps(report))
             print(json.dumps(report), flush=True)
+        elif run.phase == "probe":
+            with metrics.open("rb") as stream:
+                stream.seek(offset)
+                rows = [json.loads(line) for line in stream]
+            steps = [r for r in rows if r["event"] == "train"]
+            batch = run.recipe.global_batch_size * run.recipe.block_size
+            expected = list(range(batch, batch * (run.stop_after_steps + 1), batch))
+            if [r["tokens"] for r in steps] != expected or not all(math.isfinite(r["loss"]) for r in steps):
+                raise RuntimeError("Incomplete or nonfinite training probe")
+            for event in ("validation", "validation_native", "final"):
+                if not any(r["event"] == event and math.isfinite(r["nll"]) for r in rows):
+                    raise RuntimeError(f"Missing finite {event} probe metric")
 
 
-def main():
-    runs = {r.name: r for r in PaperSPS.experiment_configs()}
+def main(family=PaperSPS):
+    runs = {r.name: r for r in family.experiment_configs()}
     parser = argparse.ArgumentParser()
     parser.add_argument("name", choices=runs)
     mode = parser.add_mutually_exclusive_group()
