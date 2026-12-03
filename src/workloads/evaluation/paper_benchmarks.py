@@ -8,7 +8,7 @@ import re
 
 import pyarrow.parquet as pq
 
-from workloads.evaluation.gsm8k_answers import answer
+from workloads.evaluation import gsm8k_answers
 
 
 def write_json(path, value):
@@ -102,7 +102,7 @@ class Evaluator:
         ids = self.encode(prompt)
         result, = self.generate([ids[-(self.run.context - self.run.generation_tokens):]], self.gen_params)
         out = result.outputs[0]
-        predicted, gold = answer(out.text), answer(doc["answer"])
+        predicted, gold = gsm8k_answers.answer(out.text), gsm8k_answers.answer(doc["answer"])
         if gold is None:
             raise ValueError("Missing GSM8K reference answer")
         return dict(correct=predicted == gold, predicted=predicted, gold=gold, text=out.text,
@@ -144,6 +144,7 @@ def evaluate(run, work: Path):
         raise ValueError(f"Unexpected architecture in {run.model}")
     identity = dict(name=run.name, model_files={p.name: digest(p) for p in sorted(run.model.iterdir()) if p.is_file()},
                     worker_sha256=digest(Path(__file__)), runtime=run.runtime_commit,
+                    gsm8k_scorer_sha256=digest(Path(gsm8k_answers.__file__)),
                     tasks=[asdict(t) for t in run.tasks],
                     data_files={str(t.path(f)): digest(t.path(f)) for t in run.tasks
                                 for f in (t.file, t.examples_file) if f},
