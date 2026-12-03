@@ -140,7 +140,7 @@ class Evaluator:
         return dict(correct=predicted == gold, predicted=predicted, gold=gold, scores=scores)
 
 
-def evaluate(run, work: Path, *, architecture="PaperSPSForCausalLM"):
+def evaluate(run, work: Path, *, architecture="PaperSPSForCausalLM", engine=None, serving_source=None):
     config = json.loads((run.model / "config.json").read_text())
     if config["architectures"] != [architecture]:
         raise ValueError(f"Unexpected architecture in {run.model}")
@@ -151,11 +151,14 @@ def evaluate(run, work: Path, *, architecture="PaperSPSForCausalLM"):
                     data_files={str(t.path(f)): digest(t.path(f)) for t in run.tasks
                                 for f in (t.file, t.examples_file) if f},
                     context=run.context, generation_tokens=run.generation_tokens, chunk_size=run.chunk_size)
+    if serving_source is not None:
+        identity["serving_sha256"] = digest(serving_source)
     manifest = work / "protocol.json"
     if manifest.exists() and json.loads(manifest.read_text()) != identity:
         raise ValueError("Existing benchmark attempt used different inputs")
     write_json(manifest, identity)
-    engine = Evaluator(run)
+    if engine is None:
+        engine = Evaluator(run)
     summary = {}
     for task in run.tasks:
         docs = pq.read_table(task.path()).to_pylist()

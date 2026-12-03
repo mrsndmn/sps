@@ -24,14 +24,16 @@ def vllm_worker(run, work):
         architecture, "workloads.serving.qwen_slot:SlotQwen3ForCausalLM"
     )
     bench = run.benchmarks()
-    if run.phase == "eval":
-        return evaluate(bench, work, architecture=architecture)
+    if run.phase == "probe":
+        bench = replace(bench, model=work / "model")
 
     import torch
     from workloads.evaluation.paper_benchmarks import write_json
 
-    reference = torch.load(work / "reference.pt", weights_only=True, map_location="cpu")
-    engine = Evaluator(replace(bench, model=work / "model"))
+    reference = torch.load(
+        bench.model.parent / "reference.pt", weights_only=True, map_location="cpu"
+    )
+    engine = Evaluator(bench)
     prompt = reference["prompt"]
     params = engine.params(
         temperature=0, max_tokens=1, prompt_logprobs=1, detokenize=False
@@ -70,6 +72,15 @@ def vllm_worker(run, work):
         ):
             raise RuntimeError(f"vLLM parity failed at generated token {i}")
     write_json(work / "parity.json", dict(prefill=prefill, generated=[a, b]))
+    if run.phase == "eval":
+        serving = Path(src) / "workloads/serving/qwen_slot.py"
+        evaluate(
+            bench,
+            work,
+            architecture=architecture,
+            engine=engine,
+            serving_source=serving,
+        )
 
 
 def main():

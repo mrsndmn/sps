@@ -209,9 +209,9 @@ def train(run, work):
                     ),
                     partial,
                 )
-                partial.replace(progress)
                 metrics = measure(model, dataset(run, "val"), run, device)
                 write_json(work / f"val-{step + 1}.json", metrics)
+                partial.replace(progress)
             dist.barrier()
     if rank == 0:
         with torch.no_grad():
