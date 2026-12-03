@@ -129,9 +129,11 @@ class Evaluator:
                                       prompt_logprobs=1))
         scores, greedy = [], []
         for ids, start, result in zip(prompts, starts, self.generate(prompts, params), strict=True):
-            probs = [entry[tok] for entry, tok in zip(result.prompt_logprobs[start:], ids[start:], strict=True)]
-            scores.append(sum(p.logprob for p in probs))
-            greedy.append(all(p.rank == 1 for p in probs))
+            continuation = list(zip(result.prompt_logprobs[start:], ids[start:], strict=True))
+            scores.append(sum(entry[token].logprob for entry, token in continuation))
+            # lm-eval credits an observed token tied for the maximum under BF16.
+            greedy.append(all(entry[token].logprob == max(p.logprob for p in entry.values())
+                              for entry, token in continuation))
         if name == "lambada_openai":
             return dict(correct=greedy[0], loglikelihood=scores[0])
         predicted = max(range(len(choices)), key=lambda i: scores[i] / len(choices[i]))

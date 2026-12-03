@@ -48,7 +48,7 @@ class PaperBenchmarks:
 
     @property
     def output(self):
-        return self.root / "benchmarks" / self.name
+        return self.root / "benchmarks" / "base-v1" / self.name
 
     @classmethod
     def experiment_configs(cls):
