@@ -1,11 +1,9 @@
 """Paired zero-shot chat generation on the full GSM8K test split."""
 from orchestration.named.publication import work_path
 import argparse
-from decimal import Decimal
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 
 from experiments import instruct_config as source
@@ -14,27 +12,13 @@ from workloads.readout import real_readout_eval as quality
 from workloads.readout import real_readout_run as train
 from workloads.serving import vllm_sps_common as common
 from experiments import vllm_sps_config as c
+from workloads.evaluation.gsm8k_answers import answer
 from workloads.evaluation.mmlu_results import recover_samples
 from experiments.real_readout_gsm8k import family_config as real_readout_gsm8k_settings
 from experiments.real_readout_gsm8k import experiment_configs
 ROOT = real_readout_gsm8k_settings.ROOT
 HOURS = real_readout_gsm8k_settings.HOURS
 INSTRUCTION = real_readout_gsm8k_settings.INSTRUCTION
-
-
-NUMBER = re.compile(r"####[ \t]+([+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)")
-
-
-def answer(text):
-    lines = text.rstrip().splitlines()
-    match = NUMBER.fullmatch(lines[-1].strip()) if lines else None
-    if match:
-        value = Decimal(match[1].replace(",", ""))
-        if not value:
-            return "0"
-        fixed = format(value, "f")
-        return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
-    return None
 
 
 def dataset():

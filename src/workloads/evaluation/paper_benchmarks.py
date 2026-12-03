@@ -8,6 +8,8 @@ import re
 
 import pyarrow.parquet as pq
 
+from workloads.evaluation.gsm8k_answers import answer
+
 
 def write_json(path, value):
     tmp = path.with_suffix(".tmp")
@@ -59,11 +61,6 @@ def fewshot_prefixes(task):
                + "\n\n".join(ex) + "\n\n" for s, ex in subjects.items()}
 
 
-def strict_number(text):
-    match = re.search(r"####\s*(-?[\d,]+(?:\.\d+)?)", text)
-    return match[1].replace(",", "") if match else None
-
-
 class Evaluator:
     def __init__(self, run):
         from transformers import AutoTokenizer
@@ -105,7 +102,7 @@ class Evaluator:
         ids = self.encode(prompt)
         result, = self.generate([ids[-(self.run.context - self.run.generation_tokens):]], self.gen_params)
         out = result.outputs[0]
-        predicted, gold = strict_number(out.text), strict_number(doc["answer"])
+        predicted, gold = answer(out.text), answer(doc["answer"])
         if gold is None:
             raise ValueError("Missing GSM8K reference answer")
         return dict(correct=predicted == gold, predicted=predicted, gold=gold, text=out.text,
