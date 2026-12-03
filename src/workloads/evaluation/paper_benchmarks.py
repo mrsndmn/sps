@@ -129,7 +129,7 @@ class Evaluator:
             starts.append(start - trim)
             prompts.append(ids[trim:])
             params.append(self.params(temperature=0, max_tokens=1, detokenize=False,
-                                      prompt_logprobs=1, prompt_logprob_start=starts[-1] - 1))
+                                      prompt_logprobs=1))
         scores, greedy = [], []
         for ids, start, result in zip(prompts, starts, self.generate(prompts, params), strict=True):
             probs = [entry[tok] for entry, tok in zip(result.prompt_logprobs[start:], ids[start:], strict=True)]
