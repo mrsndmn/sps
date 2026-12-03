@@ -43,4 +43,8 @@ class PretrainedSPS(nn.Module):
         positions = (indices // 2 + indices % 2)[None]
         hidden = self.backbone.model(inputs_embeds=states, attention_mask=mask[None, None],
                                      position_ids=positions, use_cache=False).last_hidden_state
-        return SimpleNamespace(logits=self.backbone.lm_head(hidden[:, 1::2]))
+        result = SimpleNamespace(logits=self.backbone.lm_head(hidden[:, 1::2]))
+        if kwargs.get("return_real_logits", False):
+            with torch.no_grad():
+                result.real_logits = self.backbone.lm_head(hidden[:, ::2])
+        return result

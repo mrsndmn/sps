@@ -140,9 +140,9 @@ class Evaluator:
         return dict(correct=predicted == gold, predicted=predicted, gold=gold, scores=scores)
 
 
-def evaluate(run, work: Path):
+def evaluate(run, work: Path, *, architecture="PaperSPSForCausalLM"):
     config = json.loads((run.model / "config.json").read_text())
-    if config["architectures"] != ["PaperSPSForCausalLM"]:
+    if config["architectures"] != [architecture]:
         raise ValueError(f"Unexpected architecture in {run.model}")
     identity = dict(name=run.name, model_files={p.name: digest(p) for p in sorted(run.model.iterdir()) if p.is_file()},
                     worker_sha256=digest(Path(__file__)), runtime=run.runtime_commit,

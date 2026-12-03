@@ -8,6 +8,7 @@ FAMILIES = {
     "standard-8k": "standard_8k:Standard8k",
     "paper-sps": "paper_reproduction:PaperSPS",
     "paper-sps-benchmarks": "paper_benchmarks:PaperBenchmarks",
+    "qwen-slot": "qwen_slot:SlotRun",
     **dict.fromkeys(WORKER_SCRIPTS, "shared"),
     "qwen3-base-long-ce": "base50",
     "qwen3-base-sps-adapters": "qwen_adapter_run",
