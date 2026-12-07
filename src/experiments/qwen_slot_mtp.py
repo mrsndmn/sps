@@ -21,7 +21,7 @@ class SlotMTPRun:
     context: int = 512
     stage_fraction: float = 0.2
     embed_lr: float = 1e-2
-    full_lr: float = 1e-5
+    sps_lr: float = 1e-5
     betas: tuple = (0.9, 0.95)
     decay: float = 0.01
     clip: float = 1.0

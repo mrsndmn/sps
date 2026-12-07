@@ -114,14 +114,21 @@ def parent_parity(mtp, reference, device):
 
 
 def optimizer_for(model, run, frozen):
-    model.set_stage(frozen)
+    # The backbone stays frozen for the entire run so real-token logits remain
+    # the base model's exactly (single-copy drafter+verifier serving). The SPS
+    # side is what the second stage trains: prediction, slot projections and
+    # the horizon embeddings.
+    model.set_stage(True)
     if not frozen:
-        model.backbone.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False}
-        )
+        model.embedding_only = False
+        model.prediction.requires_grad_(True)
+        names = ["q_proj"] if run.mode == "q_sps" else ["q_proj", "k_proj", "v_proj"]
+        for layer in model.backbone.model.layers:
+            for name in names:
+                getattr(layer.self_attn, name).slot.requires_grad_(True)
     return torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
-        lr=run.embed_lr if frozen else run.full_lr,
+        lr=run.embed_lr if frozen else run.sps_lr,
         betas=run.betas,
         weight_decay=0.0 if frozen else run.decay,
     )
@@ -230,9 +237,25 @@ def train(run: SlotMTPRun, work):
         restore_optimizer(optimizer, state["optimizer"])
     state = None
     trainable = {n for n, p in mtp.named_parameters() if p.requires_grad}
-    expected = {"new_embeddings"} if frozen else set(mtp.state_dict())
+    expected = (
+        {"new_embeddings"}
+        if frozen
+        else {"prediction", "new_embeddings"}
+        | {n for n, _ in mtp.named_parameters() if ".slot." in n}
+    )
     if trainable != expected:
         raise RuntimeError(f"Unexpected trainable parameters: {trainable - expected}")
+    # The real path must stay bitwise fixed so one copy serves as drafter and
+    # verifier; audit it exactly at the end of training.
+    frozen_weights = (
+        {
+            name: parameter.detach().cpu().clone()
+            for name, parameter in mtp.named_parameters()
+            if name.startswith("backbone.") and ".slot." not in name
+        }
+        if rank == 0 and not probe
+        else None
+    )
     if rank == 0 and not probe and start == 0:
         with torch.no_grad():
             write_json(
@@ -359,6 +382,15 @@ def train(run: SlotMTPRun, work):
                 ),
             )
     elif rank == 0:
+        drifted = [
+            name
+            for name, parameter in mtp.named_parameters()
+            if name.startswith("backbone.")
+            and ".slot." not in name
+            and not torch.equal(parameter.detach().cpu(), frozen_weights[name])
+        ]
+        if drifted:
+            raise RuntimeError(f"Real path drifted during MTP adaptation: {drifted[:3]}")
         save(work / "final.pt", steps)
         with torch.no_grad():
             heldout = horizon_quality(mtp, dataset(run, "test"), run, device)
@@ -380,6 +412,7 @@ def train(run: SlotMTPRun, work):
                 stage_steps=transition,
                 parent=run.parent_shas[run.mode],
                 data=run.train_sha,
+                frozen_backbone=True,
                 export=str(work / "model"),
                 export_sha=digest(work / "model" / "slot.safetensors"),
             ),

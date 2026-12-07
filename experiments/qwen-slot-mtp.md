@@ -2,10 +2,10 @@
 
 Multi-token prediction heads over the slot projections should speed up speculative
 decoding with the trained `q_sps` and `qkv_sps` arms while retaining their
-next-token quality. Reusing the vLLM SPS-MTP staged recipe (embedding-only stage
-followed by a full unfreeze) should hold the trained slot projections fixed long
-enough to fit the new horizon embeddings, mirroring the frozen-parent guarantee
-of the slot family.
+next-token quality. The backbone stays frozen for the whole run, so the real-token
+path remains the base Qwen3 exactly and a single checkpoint can serve as both
+SPS drafter and base verifier in speculative decoding; the first stage fits the
+new horizon embeddings, the second tunes the SPS side (prediction, slot weights).
 
 # Setup
 
@@ -22,3 +22,5 @@ None yet.
 # Changelog
 
 - 2026-12-07: Added the MTP tuning family over both trained slot projection arms.
+- 2026-12-07: Frozen-backbone design — both stages keep the real path bitwise
+  fixed (audited at the end of training), stage two trains only the SPS side.

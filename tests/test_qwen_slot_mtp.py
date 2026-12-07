@@ -79,7 +79,11 @@ def test_width_generalized_first_slot_matches_width_two_parent():
 
 
 def test_staged_training_trains_only_new_embeddings_then_everything():
+    from experiments.qwen_slot_mtp import SlotMTPRun
+    from workloads.adaptation.qwen_slot_mtp import optimizer_for
+
     sps, model = tiny()
+    run = SlotMTPRun("q_sps", "train", 4, 3277, "probe")
     tokens = torch.tensor([[1, 2, 3, 4, 5]])
     labels = horizon_targets(tokens, torch.ones_like(tokens), 4)
     slot = {
@@ -88,19 +92,31 @@ def test_staged_training_trains_only_new_embeddings_then_everything():
         if ".slot." in name
     }
     parent = sps.prediction.detach().clone()
-    model.set_stage(True)
+    real = {
+        name: parameter.detach().clone()
+        for name, parameter in sps.backbone.named_parameters()
+        if ".slot." not in name
+    }
+    optimizer = optimizer_for(model, run, frozen=True)
+    assert optimizer.param_groups[0]["lr"] == run.embed_lr
     loss, count = model(tokens[:, :-1], targets=labels)
     loss.backward()
+    # Stage one supervises horizons 1..3 only (embedding_only) and trains only
+    # the horizon embeddings.
     assert count == 6
     assert model.new_embeddings.grad.abs().sum() > 0
-    assert all(p.grad is None for p in model.backbone.parameters())
     assert model.prediction.grad is None
+    assert all(p.grad is None for p in model.backbone.parameters())
+    optimizer.step()
+    assert torch.equal(parent, model.prediction)
     model.zero_grad()
-    model.set_stage(False)
+    optimizer = optimizer_for(model, run, frozen=False)
+    assert optimizer.param_groups[0]["lr"] == run.sps_lr
     loss, count = model(tokens[:, :-1], targets=labels)
     loss.backward()
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     optimizer.step()
+    # Stage two also supervises horizon 0 and trains prediction plus slot
+    # projections, leaving the real path bitwise unchanged.
     assert count == 10
     assert not torch.equal(parent, model.prediction)
     moved = {
@@ -109,6 +125,9 @@ def test_staged_training_trains_only_new_embeddings_then_everything():
         if ".slot." in name
     }
     assert any(not torch.equal(v, slot[name]) for name, v in moved.items())
+    for name, parameter in sps.backbone.named_parameters():
+        if ".slot." not in name:
+            assert torch.equal(parameter.detach(), real[name]), name
 
 
 def test_labels_for_shapes_and_masks():
