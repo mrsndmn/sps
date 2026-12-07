@@ -65,8 +65,8 @@ class SlotMTPRun:
             cls(mode, phase, gpus, steps, dependency)
             for mode in ("q_sps", "qkv_sps")
             for phase, gpus, steps, dependency in (
-                ("probe", 4, 8, None),
-                ("train", 4, 3277, "probe"),
+                ("probe", 8, 8, None),
+                ("train", 8, 3277, "probe"),
                 ("eval", 1, 3277, "train"),
             )
         ]
