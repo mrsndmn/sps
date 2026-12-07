@@ -73,7 +73,7 @@ def measure(model, rows, run, device):
     )
 
 
-def export(model, run, folder):
+def export(model, run, folder, *, embeddings=None, sps_horizons=1):
     folder.mkdir(exist_ok=True)
     for source in run.snapshot.iterdir():
         if source.name != "config.json":
@@ -83,12 +83,14 @@ def export(model, run, folder):
             target.symlink_to(source.resolve())
     config = json.loads((run.snapshot / "config.json").read_text())
     config.update(
-        architectures=["SlotQwen3ForCausalLM"], slot_mode=run.mode, sps_horizons=1
+        architectures=["SlotQwen3ForCausalLM"],
+        slot_mode=run.mode,
+        sps_horizons=sps_horizons,
     )
     write_json(folder / "config.json", config)
-    tensors = {
-        "sps_prediction_embeddings": model.prediction.detach().cpu()[None].bfloat16()
-    }
+    if embeddings is None:
+        embeddings = model.prediction.detach().cpu()[None]
+    tensors = {"sps_prediction_embeddings": embeddings.detach().cpu().bfloat16()}
     for index, layer in enumerate(model.backbone.model.layers):
         names = ["q_proj"] if run.mode == "q_sps" else ["q_proj", "k_proj", "v_proj"]
         weights = [

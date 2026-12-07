@@ -10,6 +10,7 @@ FAMILIES = {
     "paper-sps-benchmarks": "paper_benchmarks:PaperBenchmarks",
     "qwen3-base-paper-benchmarks": "paper_benchmarks:BaseModelBenchmarks",
     "qwen-slot": "qwen_slot:SlotRun",
+    "qwen-slot-mtp": "qwen_slot_mtp:SlotMTPRun",
     **dict.fromkeys(WORKER_SCRIPTS, "shared"),
     "qwen3-base-long-ce": "base50",
     "qwen3-base-sps-adapters": "qwen_adapter_run",

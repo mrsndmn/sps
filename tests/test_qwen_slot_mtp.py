@@ -1,0 +1,141 @@
+"""Width-generalized slot projections and staged MTP adaptation contracts."""
+
+from copy import deepcopy
+
+import numpy as np
+import pytest
+import torch
+from transformers import Qwen3Config, Qwen3ForCausalLM
+
+from modeling.models.sps.pretrained import PretrainedSPS
+from modeling.models.sps.slot import SlotProjection, attach_slot_projections
+from workloads.adaptation.qwen_slot_mtp import labels_for
+from workloads.serving.vllm_sps_model import QwenSPSMTP, horizon_targets
+
+
+def tiny(head_dim=8):
+    torch.manual_seed(7)
+    cfg = Qwen3Config(
+        vocab_size=31,
+        hidden_size=24,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=6,
+        num_key_value_heads=2,
+        head_dim=head_dim,
+        max_position_embeddings=128,
+        attention_dropout=0.0,
+    )
+    cfg._attn_implementation = "sdpa"
+    sps = PretrainedSPS(Qwen3ForCausalLM(cfg)).eval()
+    attach_slot_projections(sps, "q_sps", width=5)
+    return sps, QwenSPSMTP(sps, 4).eval()
+
+
+def test_width_generalization_routes_real_and_slot_positions():
+    torch.manual_seed(4)
+    linear = torch.nn.Linear(5, 3)
+    wide = SlotProjection(linear, width=4)
+    narrow = SlotProjection(deepcopy(linear), width=2)
+    x = torch.randn(2, 8, 5)
+    real = x[:, [0, 4]]
+    slot = x[:, [1, 2, 3, 5, 6, 7]]
+    assert torch.equal(wide(x)[:, [0, 4]], linear(real))
+    assert torch.equal(wide(x)[:, [1, 2, 3, 5, 6, 7]], wide.slot(slot))
+    interleaved = torch.cat(
+        (real[:, 0:1], slot[:, 0:1], real[:, 1:2], slot[:, 3:4]), dim=1
+    )
+    assert torch.equal(narrow(interleaved), wide(x)[:, [0, 1, 4, 5]])
+
+
+def test_width_generalized_first_slot_matches_width_two_parent():
+    torch.manual_seed(9)
+    cfg = Qwen3Config(
+        vocab_size=31,
+        hidden_size=24,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=6,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=128,
+        attention_dropout=0.0,
+    )
+    cfg._attn_implementation = "sdpa"
+    legacy = PretrainedSPS(Qwen3ForCausalLM(cfg)).eval()
+    attach_slot_projections(legacy, "q_sps", width=2)
+    wide = PretrainedSPS(Qwen3ForCausalLM(cfg)).eval()
+    attach_slot_projections(wide, "q_sps", width=5)
+    pairs = zip(legacy.named_parameters(), wide.named_parameters(), strict=True)
+    for (legacy_name, legacy_parameter), (wide_name, wide_parameter) in pairs:
+        assert legacy_name == wide_name
+        wide_parameter.data.copy_(legacy_parameter.data)
+    mtp = QwenSPSMTP(wide, 4).eval()
+    ids = torch.tensor([[2, 4, 8, 6, 3]])
+    with torch.no_grad():
+        torch.testing.assert_close(
+            mtp(ids).logits[:, :, 0], legacy(ids).logits, atol=1e-6, rtol=1e-5
+        )
+
+
+def test_staged_training_trains_only_new_embeddings_then_everything():
+    sps, model = tiny()
+    tokens = torch.tensor([[1, 2, 3, 4, 5]])
+    labels = horizon_targets(tokens, torch.ones_like(tokens), 4)
+    slot = {
+        name: parameter.detach().clone()
+        for name, parameter in sps.named_parameters()
+        if ".slot." in name
+    }
+    parent = sps.prediction.detach().clone()
+    model.set_stage(True)
+    loss, count = model(tokens[:, :-1], targets=labels)
+    loss.backward()
+    assert count == 6
+    assert model.new_embeddings.grad.abs().sum() > 0
+    assert all(p.grad is None for p in model.backbone.parameters())
+    assert model.prediction.grad is None
+    model.zero_grad()
+    model.set_stage(False)
+    loss, count = model(tokens[:, :-1], targets=labels)
+    loss.backward()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    optimizer.step()
+    assert count == 10
+    assert not torch.equal(parent, model.prediction)
+    moved = {
+        name: parameter
+        for name, parameter in sps.named_parameters()
+        if ".slot." in name
+    }
+    assert any(not torch.equal(v, slot[name]) for name, v in moved.items())
+
+
+def test_labels_for_shapes_and_masks():
+    row = np.arange(513, dtype=np.uint32) % 29 + 1
+    inputs, labels = labels_for(row, torch.device("cpu"), 4)
+    assert inputs.shape == (1, 512)
+    assert labels.shape == (1, 512, 4)
+    assert (labels[0, :, 0] == row.astype(np.int64)[None, 1:513]).all()
+    assert (labels[0, -1:, 1] == -100).all()
+    assert (labels[0, -2:, 2] == -100).all()
+    assert (labels[0, -3:, 3] == -100).all()
+
+
+@pytest.mark.cuda
+@pytest.mark.slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mode", ["q_sps", "qkv_sps"])
+def test_trained_parent_parity_at_mtp_width(mode):
+    from experiments.qwen_slot_mtp import SlotMTPRun
+    from workloads.adaptation.qwen_slot_mtp import load_slot_model, parent_parity
+
+    run = SlotMTPRun(mode, "train", 4, 3277, "probe")
+    device = torch.device("cuda")
+    model = load_slot_model(run, device).eval()
+    reference = torch.load(
+        run.parent_export.parent / "reference.pt", weights_only=True, map_location="cpu"
+    )
+    with torch.no_grad():
+        parity = parent_parity(QwenSPSMTP(model, run.horizons).to(device), reference, device)
+    assert parity["first"] == reference["first"]
