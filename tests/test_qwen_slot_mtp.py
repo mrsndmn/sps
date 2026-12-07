@@ -13,7 +13,7 @@ from workloads.adaptation.qwen_slot_mtp import labels_for
 from workloads.serving.vllm_sps_model import QwenSPSMTP, horizon_targets
 
 
-def tiny(head_dim=8):
+def tiny(head_dim=8, mode="q_sps"):
     torch.manual_seed(7)
     cfg = Qwen3Config(
         vocab_size=31,
@@ -25,10 +25,13 @@ def tiny(head_dim=8):
         head_dim=head_dim,
         max_position_embeddings=128,
         attention_dropout=0.0,
+        # Matches the pinned Qwen3-1.7B-Base, where lm_head is tied and the
+        # trainable check must not rely on state_dict parameter names.
+        tie_word_embeddings=True,
     )
     cfg._attn_implementation = "sdpa"
     sps = PretrainedSPS(Qwen3ForCausalLM(cfg)).eval()
-    attach_slot_projections(sps, "q_sps", width=5)
+    attach_slot_projections(sps, mode, width=5)
     return sps, QwenSPSMTP(sps, 4).eval()
 
 
@@ -78,12 +81,13 @@ def test_width_generalized_first_slot_matches_width_two_parent():
         )
 
 
-def test_staged_training_trains_only_new_embeddings_then_everything():
+@pytest.mark.parametrize("mode", ["q_sps", "qkv_sps"])
+def test_staged_training_freezes_backbone_and_trains_sps_side(mode):
     from experiments.qwen_slot_mtp import SlotMTPRun
     from workloads.adaptation.qwen_slot_mtp import optimizer_for
 
-    sps, model = tiny()
-    run = SlotMTPRun("q_sps", "train", 4, 3277, "probe")
+    sps, model = tiny(mode=mode)
+    run = SlotMTPRun(mode, "train", 4, 3277, "probe")
     tokens = torch.tensor([[1, 2, 3, 4, 5]])
     labels = horizon_targets(tokens, torch.ones_like(tokens), 4)
     slot = {
@@ -94,8 +98,8 @@ def test_staged_training_trains_only_new_embeddings_then_everything():
     parent = sps.prediction.detach().clone()
     real = {
         name: parameter.detach().clone()
-        for name, parameter in sps.backbone.named_parameters()
-        if ".slot." not in name
+        for name, parameter in sps.named_parameters()
+        if name.startswith("backbone.") and ".slot." not in name
     }
     optimizer = optimizer_for(model, run, frozen=True)
     assert optimizer.param_groups[0]["lr"] == run.embed_lr
@@ -125,9 +129,26 @@ def test_staged_training_trains_only_new_embeddings_then_everything():
         if ".slot." in name
     }
     assert any(not torch.equal(v, slot[name]) for name, v in moved.items())
-    for name, parameter in sps.backbone.named_parameters():
-        if ".slot." not in name:
-            assert torch.equal(parameter.detach(), real[name]), name
+    for name, parameter in real.items():
+        assert torch.equal(
+            dict(sps.named_parameters())[name].detach(), parameter
+        ), name
+
+
+def test_real_path_drift_flags_perturbed_checkpoint():
+    from workloads.adaptation.qwen_slot_mtp import real_path_drift
+
+    sps, _ = tiny()
+    pristine = {
+        name: parameter.detach().cpu().clone()
+        for name, parameter in sps.named_parameters()
+        if name.startswith("backbone.") and ".slot." not in name
+    }
+    assert real_path_drift(sps, pristine) == []
+    target = "backbone.model.layers.0.self_attn.q_proj.real.weight"
+    with torch.no_grad():
+        dict(sps.named_parameters())[target].add_(1.0)
+    assert real_path_drift(sps, pristine) == [target]
 
 
 def test_labels_for_shapes_and_masks():

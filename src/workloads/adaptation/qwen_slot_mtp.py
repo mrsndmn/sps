@@ -147,6 +147,7 @@ def matches_training_input(state, run, steps, transition):
     return (
         state.get("mode") == run.mode
         and state.get("horizons") == run.horizons
+        and state.get("recipe") == "frozen-backbone-sps"
         and state.get("training_steps") == steps
         and state.get("stage_steps") == transition
         and state.get("global_batch") == run.batch
@@ -159,6 +160,17 @@ def matches_training_input(state, run, steps, transition):
 def matches_schedule(state, steps, transition):
     step = state["step"]
     return 0 < step <= steps and state["frozen"] == (step <= transition)
+
+
+def real_path_drift(model, pristine):
+    """Real-path parameters (backbone minus slot copies) that differ from pristine."""
+    return [
+        name
+        for name, parameter in model.named_parameters()
+        if name.startswith("backbone.")
+        and ".slot." not in name
+        and not torch.equal(parameter.detach().cpu(), pristine[name])
+    ]
 
 
 @torch.no_grad()
@@ -218,6 +230,18 @@ def train(run: SlotMTPRun, work):
             )
     del sdpa
     mtp = flex
+    # Pristine real-path weights as loaded from the parent checkpoint. The
+    # baseline must predate any resume load so checkpoints are audited against
+    # the base model rather than against themselves.
+    pristine = (
+        {
+            name: parameter.detach().cpu().clone()
+            for name, parameter in mtp.named_parameters()
+            if name.startswith("backbone.") and ".slot." not in name
+        }
+        if rank == 0 and not probe
+        else None
+    )
     start = 0
     best = float("inf")
     state = None
@@ -231,6 +255,12 @@ def train(run: SlotMTPRun, work):
             raise RuntimeError("Resume provenance mismatch")
         mtp.load_state_dict(state["model"])
         start, best = state["step"], state["best"]
+    if pristine is not None:
+        drifted = real_path_drift(mtp, pristine)
+        if drifted:
+            raise RuntimeError(
+                f"Checkpoint real path differs from the base model: {drifted[:3]}"
+            )
     frozen = start < transition
     optimizer = optimizer_for(mtp, run, frozen)
     if state is not None and state["frozen"] == frozen:
@@ -244,18 +274,10 @@ def train(run: SlotMTPRun, work):
         | {n for n, _ in mtp.named_parameters() if ".slot." in n}
     )
     if trainable != expected:
-        raise RuntimeError(f"Unexpected trainable parameters: {trainable - expected}")
-    # The real path must stay bitwise fixed so one copy serves as drafter and
-    # verifier; audit it exactly at the end of training.
-    frozen_weights = (
-        {
-            name: parameter.detach().cpu().clone()
-            for name, parameter in mtp.named_parameters()
-            if name.startswith("backbone.") and ".slot." not in name
-        }
-        if rank == 0 and not probe
-        else None
-    )
+        raise RuntimeError(
+            "Unexpected trainable parameters: "
+            f"extra {trainable - expected}, missing {expected - trainable}"
+        )
     if rank == 0 and not probe and start == 0:
         with torch.no_grad():
             write_json(
@@ -277,6 +299,7 @@ def train(run: SlotMTPRun, work):
                 best=best,
                 frozen=frozen,
                 mode=run.mode,
+                recipe="frozen-backbone-sps",
                 horizons=run.horizons,
                 training_steps=steps,
                 stage_steps=transition,
@@ -382,13 +405,7 @@ def train(run: SlotMTPRun, work):
                 ),
             )
     elif rank == 0:
-        drifted = [
-            name
-            for name, parameter in mtp.named_parameters()
-            if name.startswith("backbone.")
-            and ".slot." not in name
-            and not torch.equal(parameter.detach().cpu(), frozen_weights[name])
-        ]
+        drifted = real_path_drift(mtp, pristine)
         if drifted:
             raise RuntimeError(f"Real path drifted during MTP adaptation: {drifted[:3]}")
         save(work / "final.pt", steps)
