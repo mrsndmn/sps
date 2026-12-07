@@ -162,8 +162,17 @@ def matches_schedule(state, steps, transition):
     return 0 < step <= steps and state["frozen"] == (step <= transition)
 
 
+def pristine_real_path(model):
+    """Real-path parameters (backbone minus slot copies) of a freshly loaded model."""
+    return {
+        name: parameter.detach().cpu().clone()
+        for name, parameter in model.named_parameters()
+        if name.startswith("backbone.") and ".slot." not in name
+    }
+
+
 def real_path_drift(model, pristine):
-    """Real-path parameters (backbone minus slot copies) that differ from pristine."""
+    """Real-path parameters that differ from a pristine baseline."""
     return [
         name
         for name, parameter in model.named_parameters()
@@ -233,15 +242,7 @@ def train(run: SlotMTPRun, work):
     # Pristine real-path weights as loaded from the parent checkpoint. The
     # baseline must predate any resume load so checkpoints are audited against
     # the base model rather than against themselves.
-    pristine = (
-        {
-            name: parameter.detach().cpu().clone()
-            for name, parameter in mtp.named_parameters()
-            if name.startswith("backbone.") and ".slot." not in name
-        }
-        if rank == 0 and not probe
-        else None
-    )
+    pristine = pristine_real_path(mtp) if rank == 0 and not probe else None
     start = 0
     best = float("inf")
     state = None

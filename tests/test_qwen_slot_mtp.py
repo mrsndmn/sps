@@ -116,6 +116,10 @@ def test_staged_training_freezes_backbone_and_trains_sps_side(mode):
     model.zero_grad()
     optimizer = optimizer_for(model, run, frozen=False)
     assert optimizer.param_groups[0]["lr"] == run.sps_lr
+    # Stage two must re-enable exactly the SPS side, including every slot
+    # projection (k and v as well in qkv_sps mode).
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert trainable == {"prediction", "new_embeddings"} | set(slot)
     loss, count = model(tokens[:, :-1], targets=labels)
     loss.backward()
     optimizer.step()
@@ -136,19 +140,33 @@ def test_staged_training_freezes_backbone_and_trains_sps_side(mode):
 
 
 def test_real_path_drift_flags_perturbed_checkpoint():
-    from workloads.adaptation.qwen_slot_mtp import real_path_drift
+    from workloads.adaptation.qwen_slot_mtp import pristine_real_path, real_path_drift
 
     sps, _ = tiny()
-    pristine = {
-        name: parameter.detach().cpu().clone()
-        for name, parameter in sps.named_parameters()
-        if name.startswith("backbone.") and ".slot." not in name
-    }
+    pristine = pristine_real_path(sps)
     assert real_path_drift(sps, pristine) == []
     target = "backbone.model.layers.0.self_attn.q_proj.real.weight"
     with torch.no_grad():
         dict(sps.named_parameters())[target].add_(1.0)
     assert real_path_drift(sps, pristine) == [target]
+
+
+def test_pristine_capture_precedes_checkpoint_load():
+    # Mirrors the resume sequence in train(): the baseline is captured from
+    # the freshly loaded parent, then latest.pt is loaded on top. A poisoned
+    # real-path weight in the checkpoint must be flagged against the parent.
+    from workloads.adaptation.qwen_slot_mtp import pristine_real_path, real_path_drift
+
+    sps, _ = tiny()
+    pristine = pristine_real_path(sps)
+    state = {name: value.detach().clone() for name, value in sps.state_dict().items()}
+    target = "backbone.model.layers.0.self_attn.q_proj.real.weight"
+    state[target].add_(1.0)
+    sps.load_state_dict(state)
+    assert real_path_drift(sps, pristine) == [target]
+    with torch.no_grad():
+        dict(sps.named_parameters())[target].copy_(pristine[target])
+    assert real_path_drift(sps, pristine) == []
 
 
 def test_labels_for_shapes_and_masks():
