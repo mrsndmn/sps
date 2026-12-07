@@ -24,3 +24,5 @@ None yet.
 - 2026-12-07: Added the MTP tuning family over both trained slot projection arms.
 - 2026-12-07: Frozen-backbone design — both stages keep the real path bitwise
   fixed (audited at the end of training), stage two trains only the SPS side.
+- 2026-12-08: Both 8-GPU probes passed (parent parity holds, ~13-15s/step,
+  19-22GB peak); 3277-step training jobs launched for both arms.
