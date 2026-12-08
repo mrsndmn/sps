@@ -128,7 +128,7 @@ def decode_sweep(engine, prompts, run, warmup=2):
     for index, ids in enumerate(prompts):
         torch.cuda.synchronize()
         started = time.perf_counter()
-        (result,) = engine.generate([ids], params, use_tqdm=False)
+        (result,) = engine.generate([ids], params)
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - started
         samples.append(
@@ -152,16 +152,12 @@ def decode_sweep(engine, prompts, run, warmup=2):
 
 
 def counters(engine):
-    metrics = []
-    for metric in engine.model.get_metrics():
-        if "spec_decode" in metric.name:
-            metrics.append(
-                {
-                    "name": metric.name,
-                    "value": getattr(metric, "value", getattr(metric, "values", None)),
-                }
-            )
-    return metrics
+    """Lifetime spec-decode Prometheus counters, keyed by metric name."""
+    return {
+        metric.name: getattr(metric, "value", getattr(metric, "values", None))
+        for metric in engine.model.get_metrics()
+        if "spec_decode" in metric.name
+    }
 
 
 def speculative_config(run):
@@ -186,6 +182,8 @@ def eval_worker(run, work):
     from transformers import AutoTokenizer
 
     reference = json.loads((work / "base-reference.json").read_text())
+    if reference["snapshot"] != digest(run.snapshot / "model.safetensors"):
+        raise RuntimeError("Base snapshot does not match the recorded oracle")
     tokenizer = AutoTokenizer.from_pretrained(bench.model, local_files_only=True)
     encoder = partial(tokenizer.encode, add_special_tokens=False)
     prompts = sweep_prompts(bench, run, encoder)
@@ -195,7 +193,12 @@ def eval_worker(run, work):
     del base_engine.model
     torch.cuda.empty_cache()
 
-    engine = Evaluator(bench, speculative_config=speculative_config(run))
+    # Log stats must be on for the spec-decode counters at the end.
+    engine = Evaluator(
+        bench,
+        speculative_config=speculative_config(run),
+        disable_log_stats=False,
+    )
     parity = verify_stream(engine, reference)
     write_json(work / "parity.json", parity)
     evaluate(
@@ -203,9 +206,14 @@ def eval_worker(run, work):
         work,
         architecture=architecture,
         engine=engine,
-        serving_source=Path(__file__).with_name("qwen_slot.py"),
+        serving_source=[
+            Path(__file__).with_name("qwen_slot.py"),
+            Path(__file__).with_name("slot_route.py"),
+        ],
     )
+    before = counters(engine)
     mtp_sweep = decode_sweep(engine, prompts, run)
+    after = counters(engine)
     write_json(
         work / "serving.json",
         dict(
@@ -214,6 +222,11 @@ def eval_worker(run, work):
             speedup=base_sweep["tokens_per_second"] / mtp_sweep["tokens_per_second"]
             if mtp_sweep["tokens_per_second"]
             else None,
-            acceptance_counters_including_warmup=counters(engine),
+            spec_counters_total=after,
+            spec_counters_sweep={
+                name: after[name] - before[name]
+                for name in after
+                if name in before
+            },
         ),
     )

@@ -8,8 +8,12 @@ logits, while the slot rows draft through the SPSProposer.
 
 from functools import partial
 
+import torch
 from torch import nn
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.qwen3_sps import Qwen3SPSForCausalLM
+from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+from vllm.v1.attention.ops.sps_prediction import sps_prediction_attention
 
 from workloads.serving.slot_route import route_prediction
 
@@ -40,10 +44,6 @@ class SlotQwen3ForCausalLM(Qwen3SPSForCausalLM):
         # Mirrors the pinned fork forward, but returns the real-row hidden:
         # the verifier logits are the base model's by construction, while the
         # slot rows stay in sps_hidden for the SPSProposer.
-        from vllm.forward_context import get_forward_context
-        from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
-        from vllm.v1.attention.ops.sps_prediction import sps_prediction_attention
-
         if intermediate_tensors is not None or inputs_embeds is not None:
             raise ValueError("SPS supports text input_ids only")
         tokens = input_ids.shape[0]
@@ -112,7 +112,8 @@ class SlotQwen3ForCausalLM(Qwen3SPSForCausalLM):
             x = layer.mlp(x)
         x, _ = self.model.norm(x, residual)
         hidden = x.reshape(tokens, width, -1)
-        self.sps_hidden = hidden[:, 1:]
-        self.sps_positions = positions.clone()
-        self.sps_forward_count += 1
+        # Same buffer contract as the pinned fork: every captured shape writes
+        # the persistent buffers, so graph replays cannot leak stale states.
+        self.sps_hidden[:tokens].copy_(hidden[:, 1:])
+        self.sps_positions[:tokens].copy_(positions)
         return hidden[:, 0].contiguous()

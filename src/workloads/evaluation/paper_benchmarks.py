@@ -62,7 +62,7 @@ def fewshot_prefixes(task):
 
 
 class Evaluator:
-    def __init__(self, run, speculative_config=None):
+    def __init__(self, run, speculative_config=None, disable_log_stats=True):
         from transformers import AutoTokenizer
         from vllm import LLM, SamplingParams
 
@@ -73,7 +73,8 @@ class Evaluator:
                          max_model_len=run.context, max_num_batched_tokens=run.context, max_num_seqs=1,
                          enable_chunked_prefill=False, enable_prefix_caching=False, async_scheduling=False,
                          attention_config={"backend": "TRITON_ATTN"}, kv_cache_memory_bytes=2 << 30,
-                         speculative_config=speculative_config)
+                         speculative_config=speculative_config,
+                         disable_log_stats=disable_log_stats)
         labels = [self.encode(" " + letter) for letter in "ABCD"]
         if any(len(ids) != 1 for ids in labels):
             raise ValueError("Expected single-token GPT-2 labels")
@@ -153,7 +154,11 @@ def evaluate(run, work: Path, *, architecture="PaperSPSForCausalLM", engine=None
                                 for f in (t.file, t.examples_file) if f},
                     context=run.context, generation_tokens=run.generation_tokens, chunk_size=run.chunk_size)
     if serving_source is not None:
-        identity["serving_sha256"] = digest(serving_source)
+        sources = serving_source if isinstance(serving_source, (list, tuple)) else (serving_source,)
+        h = sha256()
+        for path in sorted(sources, key=lambda p: p.name):
+            h.update(digest(path).encode())
+        identity["serving_sha256"] = h.hexdigest()
     manifest = work / "protocol.json"
     if manifest.exists() and json.loads(manifest.read_text()) != identity:
         raise ValueError("Existing benchmark attempt used different inputs")

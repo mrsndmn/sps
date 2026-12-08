@@ -1,6 +1,7 @@
 """Width-generalized slot projections and staged MTP adaptation contracts."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -178,6 +179,104 @@ def test_route_prediction_routes_width_five_and_legacy_width_two():
         )
         assert torch.equal(routed[slot_rows], projection(x[slot_rows]))
         assert bias is None
+
+
+def test_decode_sweep_generate_signature_and_sums():
+    # The evaluator's generate takes exactly (prompts, params); the sweep must
+    # not pass engine-specific kwargs through it (the fake rejects extras).
+    from experiments.qwen_slot_mtp import SlotMTPRun
+    from workloads.serving.qwen_slot_mtp import decode_sweep
+
+    run = SlotMTPRun("q_sps", "eval", 1, 3277, "train")
+
+    class Engine:
+        def params(self, **kwargs):
+            assert kwargs == dict(temperature=0, max_tokens=run.sweep_tokens)
+            return kwargs
+
+        def generate(self, prompts, params):
+            assert len(prompts) == 1 and isinstance(prompts[0], list)
+            return (SimpleNamespace(outputs=[SimpleNamespace(token_ids=[7, 8, 9])]),)
+
+    sweep = decode_sweep(Engine(), [[1, 2], [3], [4, 5, 6]], run, warmup=1)
+    assert [s["warmup"] for s in sweep["samples"]] == [True, False, False]
+    assert sweep["tokens"] == 6
+    assert sweep["seconds"] > 0
+    assert sweep["tokens_per_second"] > 0
+
+
+def test_counters_extracts_spec_decode_metrics():
+    from workloads.serving.qwen_slot_mtp import counters
+
+    engine = SimpleNamespace(
+        model=SimpleNamespace(
+            get_metrics=lambda: [
+                SimpleNamespace(name="vllm:spec_decode_num_accepted_tokens", value=5.0),
+                SimpleNamespace(name="vllm:num_generation_tokens", value=100.0),
+            ]
+        )
+    )
+    assert counters(engine) == {"vllm:spec_decode_num_accepted_tokens": 5.0}
+
+
+def test_verify_stream_accepts_matching_and_rejects_divergent():
+    from workloads.serving.qwen_slot_mtp import verify_stream
+
+    prompt = [3, 5, 7, 11]
+    reference = dict(
+        prompt=prompt,
+        prompt_lp=[-0.1, -0.2, -0.3],
+        first=13,
+        first_logprobs=[-20.0] * 100,
+        second_logprobs=[-20.0] * 100,
+    )
+    reference["first_logprobs"][13] = -0.05
+    reference["second_logprobs"][17] = -0.05
+
+    class Engine:
+        def __init__(self, first, second, prefill=None):
+            self.first, self.second = first, second
+            self.prefill = prefill if prefill is not None else reference["prompt_lp"]
+
+        def params(self, **kwargs):
+            return dict(kwargs)
+
+        def generate(self, prompts, params):
+            (ids,) = prompts
+            if params.get("prompt_logprobs") is not None:
+                entries = [
+                    {token: SimpleNamespace(logprob=lp)}
+                    for token, lp in zip(ids[1:], self.prefill, strict=True)
+                ]
+                return (SimpleNamespace(prompt_logprobs=[None, *entries], outputs=[]),)
+            tokens = [self.first, self.second]
+            logprobs = []
+            for i, token in enumerate(tokens):
+                expected = reference["first_logprobs"] if i == 0 else reference["second_logprobs"]
+                logprobs.append({token: SimpleNamespace(logprob=expected[token])})
+            return (
+                SimpleNamespace(
+                    prompt_logprobs=[],
+                    outputs=[SimpleNamespace(token_ids=tokens, logprobs=logprobs)],
+                ),
+            )
+
+    parity = verify_stream(Engine(13, 17), reference)
+    assert parity["generated"] == [13, 17]
+    assert parity["prefill"] == reference["prompt_lp"]
+    with pytest.raises(RuntimeError):
+        verify_stream(Engine(99, 17), reference)
+
+
+def test_speculative_config_matches_run_horizons():
+    from experiments.qwen_slot_mtp import SlotMTPRun
+    from workloads.serving.qwen_slot_mtp import speculative_config
+
+    run = SlotMTPRun("q_sps", "eval", 1, 3277, "train")
+    config = speculative_config(run)
+    assert config["method"] == "custom_class"
+    assert config["model"] == "vllm.v1.spec_decode.sps_proposer.SPSProposer"
+    assert config["num_speculative_tokens"] == 3
 
 
 def test_pristine_capture_precedes_checkpoint_load():
