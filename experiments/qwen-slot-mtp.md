@@ -13,7 +13,12 @@ Training function: `workloads.adaptation.qwen_slot_mtp.train`.
 
 # Results
 
-None yet.
+Both arms trained 3277 steps with the real path audited bitwise frozen
+(`frozen_backbone: true`). Heldout per-horizon NLL (test slice): q_sps
+2.53/4.47/5.36/5.82, qkv_sps 2.51/4.34/5.22/5.70 (h1..h4). Horizon-1 held
+its parent quality (2.519/2.510 before); deeper horizons improved massively
+from ~9.8-10.8 NLL to 4.3-5.8 NLL, with top-1 accuracy rising from ~2-3% to
+10-25%.
 
 # Conclusions
 
@@ -26,3 +31,5 @@ None yet.
   fixed (audited at the end of training), stage two trains only the SPS side.
 - 2026-12-08: Both 8-GPU probes passed (parent parity holds, ~13-15s/step,
   19-22GB peak); 3277-step training jobs launched for both arms.
+- 2026-12-08: Both trainings completed with the frozen-backbone audit passing;
+  heldout horizon quality recorded above.
