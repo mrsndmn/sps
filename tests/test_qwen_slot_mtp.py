@@ -151,6 +151,35 @@ def test_real_path_drift_flags_perturbed_checkpoint():
     assert real_path_drift(sps, pristine) == [target]
 
 
+def test_route_prediction_routes_width_five_and_legacy_width_two():
+    from types import SimpleNamespace
+
+    from workloads.serving.slot_route import route_prediction
+
+    hidden, out = 5, 3
+    projection = torch.nn.Linear(hidden, out, bias=False)
+    with torch.no_grad():
+        projection.weight.copy_(
+            torch.arange(out * hidden, dtype=torch.float32).reshape(out, hidden)
+        )
+    for horizons in (4, 1):
+        width = horizons + 1
+        model = SimpleNamespace(sps_horizons=horizons)
+        x = torch.randn(10, hidden)
+        packed = torch.full((10, out), -7.0)
+        routed, bias = route_prediction(
+            projection, model, None, (x,), (packed, None)
+        )
+        positions = torch.arange(10)
+        real_rows = positions[positions % width == 0]
+        slot_rows = positions[positions % width != 0]
+        assert torch.equal(
+            routed[real_rows], torch.full((len(real_rows), out), -7.0)
+        )
+        assert torch.equal(routed[slot_rows], projection(x[slot_rows]))
+        assert bias is None
+
+
 def test_pristine_capture_precedes_checkpoint_load():
     # Mirrors the resume sequence in train(): the baseline is captured from
     # the freshly loaded parent, then latest.pt is loaded on top. A poisoned

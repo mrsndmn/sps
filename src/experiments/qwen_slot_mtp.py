@@ -6,7 +6,9 @@ from typing import ClassVar
 
 from experiments.environment import COMMON_ROOT, HF_HOME
 from experiments.launch import Launch
+from experiments.paper_benchmarks import PaperBenchmarks
 from experiments.qwen_adapter_run import family_config as parent
+from experiments.qwen_slot import SlotBench
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,8 @@ class SlotMTPRun:
     val_rows: int = 32
     backend: str = "flex_attention"
     timeout_hours: float = 36.0
+    sweep_rows: int = 96
+    sweep_tokens: int = 128
     source: str = "ea980cb0a6c2ae4b936e82123acc929f1cec04c1"
     train_sha: str = "4e0d20d2154361cc2bf8b22ecc2f3216297ba85d1988c014b888ef192446396d"
     parent_shas: ClassVar = {
@@ -58,6 +62,18 @@ class SlotMTPRun:
     @property
     def stage_steps(self):
         return round(self.steps * self.stage_fraction)
+
+    def benchmarks(self):
+        template = PaperBenchmarks.experiment_configs()[0]
+        return SlotBench(
+            self.mode,
+            self.root / self.mode / "train" / "model",
+            template.tasks,
+            template.context,
+            template.generation_tokens,
+            template.chunk_size,
+            template.runtime_commit,
+        )
 
     @classmethod
     def experiment_configs(cls):

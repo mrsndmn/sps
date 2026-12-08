@@ -11,6 +11,11 @@ new horizon embeddings, the second tunes the SPS side (prediction, slot weights)
 
 Training function: `workloads.adaptation.qwen_slot_mtp.train`.
 
+Evaluation function: `workloads.serving.qwen_slot_mtp.eval_worker` — the vLLM
+engine returns the real-row hidden (verifier = base Qwen3) while the slot rows
+draft through the SPSProposer; a greedy gate against a base oracle precedes the
+paper benchmark protocol and a decode sweep versus base-alone.
+
 # Results
 
 Both arms trained 3277 steps with the real path audited bitwise frozen
@@ -33,3 +38,5 @@ None yet.
   19-22GB peak); 3277-step training jobs launched for both arms.
 - 2026-12-08: Both trainings completed with the frozen-backbone audit passing;
   heldout horizon quality recorded above.
+- 2026-12-08: Implemented the self-speculative serving eval: width-generic slot
+  routing and a real-row verifier forward for multi-horizon exports.

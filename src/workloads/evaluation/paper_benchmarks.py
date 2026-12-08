@@ -62,7 +62,7 @@ def fewshot_prefixes(task):
 
 
 class Evaluator:
-    def __init__(self, run):
+    def __init__(self, run, speculative_config=None):
         from transformers import AutoTokenizer
         from vllm import LLM, SamplingParams
 
@@ -72,7 +72,8 @@ class Evaluator:
         self.model = LLM(model=str(run.model), dtype="bfloat16", enforce_eager=True,
                          max_model_len=run.context, max_num_batched_tokens=run.context, max_num_seqs=1,
                          enable_chunked_prefill=False, enable_prefix_caching=False, async_scheduling=False,
-                         attention_config={"backend": "TRITON_ATTN"}, kv_cache_memory_bytes=2 << 30)
+                         attention_config={"backend": "TRITON_ATTN"}, kv_cache_memory_bytes=2 << 30,
+                         speculative_config=speculative_config)
         labels = [self.encode(" " + letter) for letter in "ABCD"]
         if any(len(ids) != 1 for ids in labels):
             raise ValueError("Expected single-token GPT-2 labels")
