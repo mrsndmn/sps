@@ -181,9 +181,12 @@ def test_route_prediction_routes_width_five_and_legacy_width_two():
         assert bias is None
 
 
-def test_decode_sweep_generate_signature_and_sums():
+def test_decode_sweep_generate_signature_and_sums(monkeypatch):
     # The evaluator's generate takes exactly (prompts, params); the sweep must
     # not pass engine-specific kwargs through it (the fake rejects extras).
+    # CUDA barriers are not needed against a fake engine and would fail on
+    # CPU-only CI.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     from experiments.qwen_slot_mtp import SlotMTPRun
     from workloads.serving.qwen_slot_mtp import decode_sweep
 
@@ -217,6 +220,27 @@ def test_counters_extracts_spec_decode_metrics():
         )
     )
     assert counters(engine) == {"vllm:spec_decode_num_accepted_tokens": 5.0}
+
+
+def test_counter_deltas_subtracts_scalars_and_per_position_vectors():
+    # The fork reports the per-position acceptance metric as a vector; the
+    # sweep delta must subtract element-wise instead of subtracting lists.
+    from workloads.serving.qwen_slot_mtp import counter_deltas
+
+    deltas = counter_deltas(
+        {
+            "vllm:spec_decode_num_accepted_tokens": 5.0,
+            "vllm:spec_decode_num_accepted_tokens_per_pos": [2, 0, 0],
+        },
+        {
+            "vllm:spec_decode_num_accepted_tokens": 9.0,
+            "vllm:spec_decode_num_accepted_tokens_per_pos": [4, 1, 0],
+        },
+    )
+    assert deltas == {
+        "vllm:spec_decode_num_accepted_tokens": 4.0,
+        "vllm:spec_decode_num_accepted_tokens_per_pos": [2, 1, 0],
+    }
 
 
 def test_verify_stream_accepts_matching_and_rejects_divergent():

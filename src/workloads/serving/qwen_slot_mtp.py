@@ -160,6 +160,20 @@ def counters(engine):
     }
 
 
+def counter_deltas(before, after):
+    """Sweep-window counter increments; per-position vectors subtract element-wise."""
+    deltas = {}
+    for name, value in after.items():
+        if name not in before:
+            continue
+        previous = before[name]
+        if isinstance(value, list):
+            deltas[name] = [total - warm for total, warm in zip(value, previous, strict=True)]
+        else:
+            deltas[name] = value - previous
+    return deltas
+
+
 def speculative_config(run):
     return {
         "method": "custom_class",
@@ -170,6 +184,13 @@ def speculative_config(run):
 
 def eval_worker(run, work):
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    # The runtime launcher strips PYTHONPATH to the fork's site-packages; the
+    # registry inspection subprocess needs the repo src to import the class.
+    os.environ["PYTHONPATH"] = (
+        str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", "")
+    )
     from vllm import ModelRegistry
 
     architecture = "SlotQwen3ForCausalLM"
@@ -223,10 +244,6 @@ def eval_worker(run, work):
             if mtp_sweep["tokens_per_second"]
             else None,
             spec_counters_total=after,
-            spec_counters_sweep={
-                name: after[name] - before[name]
-                for name in after
-                if name in before
-            },
+            spec_counters_sweep=counter_deltas(before, after),
         ),
     )
