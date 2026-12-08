@@ -243,6 +243,53 @@ def test_counter_deltas_subtracts_scalars_and_per_position_vectors():
     }
 
 
+def test_capture_parity_extracts_prefill_and_stream():
+    from workloads.serving.qwen_slot_mtp import capture_parity
+
+    prompt = [3, 5, 7, 11]
+    expected_lp = [-0.1, -0.2, -0.3]
+    expected_top1 = [20, 30, 40]
+    stream = [13, 17]
+    generated = [{13: -0.05, 21: -3.0}, {17: -0.05, 21: -3.0}]
+
+    class Engine:
+        def params(self, **kwargs):
+            return dict(kwargs)
+
+        def generate(self, prompts, params):
+            (ids,) = prompts
+            if params.get("prompt_logprobs") is not None:
+                entries = [
+                    {
+                        token: SimpleNamespace(logprob=lp),
+                        top: SimpleNamespace(logprob=lp + 1.0),
+                    }
+                    for token, lp, top in zip(ids[1:], expected_lp, expected_top1, strict=True)
+                ]
+                return (SimpleNamespace(prompt_logprobs=[None, *entries], outputs=[]),)
+            logprobs = [
+                {
+                    token: SimpleNamespace(logprob=generated[i][token]),
+                    21: SimpleNamespace(logprob=-3.0),
+                }
+                for i, token in enumerate(stream)
+            ]
+            return (
+                SimpleNamespace(
+                    prompt_logprobs=[],
+                    outputs=[SimpleNamespace(token_ids=stream, logprobs=logprobs)],
+                ),
+            )
+
+    captured = capture_parity(Engine(), prompt)
+    assert captured["prompt"] == prompt
+    assert captured["prompt_lp"] == expected_lp
+    assert captured["top1"] == expected_top1
+    assert captured["stream"] == stream
+    assert captured["max_tokens"] == 2
+    assert captured["generated_logprobs"] == generated
+
+
 def test_verify_stream_accepts_matching_and_rejects_divergent():
     from workloads.serving.qwen_slot_mtp import POSITION0_BAND, verify_stream
 
@@ -252,6 +299,7 @@ def test_verify_stream_accepts_matching_and_rejects_divergent():
         prompt_lp=[-0.1, -0.2, -0.3],
         top1=[20, 30, 40],
         stream=[13, 17],
+        max_tokens=2,
         generated_logprobs=[{13: -0.05, 21: -3.0}, {17: -0.05, 21: -3.0}],
     )
 

@@ -46,22 +46,12 @@ def base_reference(run, work):
         logits = model(ids).logits.float().log_softmax(-1)
         first = int(logits[0, -1].argmax())
         prompt_lp = logits[0, :-1].gather(1, ids[0, 1:, None]).flatten().tolist()
-        first_logprobs = logits[0, -1].cpu()
-        second_logprobs = (
-            model(torch.tensor([prompt + [first]], device=device))
-            .logits[:, -1]
-            .float()
-            .log_softmax(-1)[0]
-            .cpu()
-        )
     write_json(
         work / "base-reference.json",
         dict(
             prompt=prompt,
             prompt_lp=prompt_lp,
             first=first,
-            first_logprobs=first_logprobs.tolist(),
-            second_logprobs=second_logprobs.tolist(),
             snapshot=digest(run.snapshot / "model.safetensors"),
         ),
     )
@@ -71,9 +61,10 @@ def base_reference(run, work):
 # are numerically fragile: bf16 rounding differences between the width-5
 # interleaved GEMMs and the base-alone GEMMs move the mass by ~0.1 and rare
 # tokens by ~1-2, and even base vLLM versus plain transformers differs ~0.6
-# there (positions 1+ agree to ~0.01). The band gates token identity plus a
-# wide logprob window that still catches structural corruption — the slot path
-# sits ~4.5 logprob units away from the real path at this position.
+# there (positions 1+ agree to ~0.01). The band is a numeric tolerance for the
+# target-token logprob; structural corruption at this position is caught by the
+# exact top-1 identity check (serving a slot row flips the top-1), and by the
+# strict positions plus the greedy stream everywhere else.
 POSITION0_BAND = 3.0
 
 
@@ -102,6 +93,7 @@ def capture_parity(engine, prompt, max_tokens=2):
         prompt_lp=prompt_lp,
         top1=top1,
         stream=result.outputs[0].token_ids,
+        max_tokens=max_tokens,
         generated_logprobs=[
             {token: entry.logprob for token, entry in d.items()}
             for d in result.outputs[0].logprobs
@@ -150,7 +142,11 @@ def verify_stream(engine, base):
     (result,) = engine.generate(
         [prompt],
         engine.params(
-            temperature=0, max_tokens=2, ignore_eos=True, detokenize=False, logprobs=1
+            temperature=0,
+            max_tokens=base["max_tokens"],
+            ignore_eos=True,
+            detokenize=False,
+            logprobs=1,
         ),
     )
     stream = result.outputs[0].token_ids
@@ -161,10 +157,9 @@ def verify_stream(engine, base):
     for i, token in enumerate(stream):
         expected = base["generated_logprobs"][i]
         observed = result.outputs[0].logprobs[i][token].logprob
-        if (
-            abs(expected[token] - observed) > 0.25
-            or (max(expected.values()) - expected[token]) > 0.25
-        ):
+        # Greedy logprobs dicts dedup to the sampled token (top-1 == sampled),
+        # so only the sampled-token closeness check can fire.
+        if abs(expected[token] - observed) > 0.25:
             raise RuntimeError(f"vLLM parity failed at generated token {i}")
     return dict(
         base_prompt_lp=base["prompt_lp"],

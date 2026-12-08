@@ -42,8 +42,8 @@ None yet.
   routing and a real-row verifier forward for multi-horizon exports.
 - 2026-12-08: Parity gate redesigned — the first prefill position is numerically
   fragile in every realization of this model (single-token context: base vLLM
-  vs plain transformers diverges ~0.6 there, spec vs base-alone ~1.3 on tail
-  tokens, while positions 1+ agree to ≤0.05), so the gate compares the
-  speculative engine against the base-alone engine served by the same runtime:
-  strict on well-conditioned positions and the greedy stream, top-1 identity
-  plus a 3.0 logprob band at the first position.
+  vs plain transformers diverges ~0.6 there, spec vs base-alone ~1.3 on the
+  target token; at later positions spec vs base-alone agrees to ≤0.013), so the
+  gate compares the speculative engine against the base-alone engine served by
+  the same runtime: strict on well-conditioned positions and the greedy stream,
+  top-1 identity plus a 3.0 logprob band at the first position.
