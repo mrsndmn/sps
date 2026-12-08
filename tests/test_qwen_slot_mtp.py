@@ -244,23 +244,25 @@ def test_counter_deltas_subtracts_scalars_and_per_position_vectors():
 
 
 def test_verify_stream_accepts_matching_and_rejects_divergent():
-    from workloads.serving.qwen_slot_mtp import verify_stream
+    from workloads.serving.qwen_slot_mtp import POSITION0_BAND, verify_stream
 
     prompt = [3, 5, 7, 11]
-    reference = dict(
+    base = dict(
         prompt=prompt,
         prompt_lp=[-0.1, -0.2, -0.3],
-        first=13,
-        first_logprobs=[-20.0] * 100,
-        second_logprobs=[-20.0] * 100,
+        top1=[20, 30, 40],
+        stream=[13, 17],
+        generated_logprobs=[{13: -0.05, 21: -3.0}, {17: -0.05, 21: -3.0}],
     )
-    reference["first_logprobs"][13] = -0.05
-    reference["second_logprobs"][17] = -0.05
 
     class Engine:
-        def __init__(self, first, second, prefill=None):
+        def __init__(self, first, second, prefill=None, top1=None, stream_logprobs=None):
             self.first, self.second = first, second
-            self.prefill = prefill if prefill is not None else reference["prompt_lp"]
+            self.prefill = prefill if prefill is not None else base["prompt_lp"]
+            self.top1 = top1 if top1 is not None else base["top1"]
+            self.stream_logprobs = (
+                stream_logprobs if stream_logprobs is not None else base["generated_logprobs"]
+            )
 
         def params(self, **kwargs):
             return dict(kwargs)
@@ -269,15 +271,18 @@ def test_verify_stream_accepts_matching_and_rejects_divergent():
             (ids,) = prompts
             if params.get("prompt_logprobs") is not None:
                 entries = [
-                    {token: SimpleNamespace(logprob=lp)}
-                    for token, lp in zip(ids[1:], self.prefill, strict=True)
+                    {
+                        token: SimpleNamespace(logprob=lp),
+                        top: SimpleNamespace(logprob=lp + 1.0),
+                    }
+                    for token, lp, top in zip(ids[1:], self.prefill, self.top1, strict=True)
                 ]
                 return (SimpleNamespace(prompt_logprobs=[None, *entries], outputs=[]),)
             tokens = [self.first, self.second]
-            logprobs = []
-            for i, token in enumerate(tokens):
-                expected = reference["first_logprobs"] if i == 0 else reference["second_logprobs"]
-                logprobs.append({token: SimpleNamespace(logprob=expected[token])})
+            logprobs = [
+                {token: SimpleNamespace(logprob=self.stream_logprobs[i].get(token, -20.0))}
+                for i, token in enumerate(tokens)
+            ]
             return (
                 SimpleNamespace(
                     prompt_logprobs=[],
@@ -285,11 +290,25 @@ def test_verify_stream_accepts_matching_and_rejects_divergent():
                 ),
             )
 
-    parity = verify_stream(Engine(13, 17), reference)
-    assert parity["generated"] == [13, 17]
-    assert parity["prefill"] == reference["prompt_lp"]
+    parity = verify_stream(Engine(13, 17), base)
+    assert parity["spec_stream"] == [13, 17]
+    assert parity["base_stream"] == [13, 17]
+    assert parity["deltas"] == [0.0, 0.0, 0.0]
+    # Divergence at a well-conditioned position fails the strict gate.
+    with pytest.raises(AssertionError):
+        verify_stream(Engine(13, 17, prefill=[-0.1, -0.9, -0.3]), base)
+    # Top-1 flip at the fragile first position is still caught.
     with pytest.raises(RuntimeError):
-        verify_stream(Engine(99, 17), reference)
+        verify_stream(Engine(13, 17, top1=[21, 30, 40]), base)
+    # The first position tolerates numeric drift inside the band.
+    verify_stream(Engine(13, 17, prefill=[-0.1 + POSITION0_BAND - 0.5, -0.2, -0.3]), base)
+    with pytest.raises(RuntimeError):
+        verify_stream(Engine(13, 17, prefill=[-0.1 + POSITION0_BAND + 0.5, -0.2, -0.3]), base)
+    # Greedy stream identity and decode logprobs are exact.
+    with pytest.raises(RuntimeError):
+        verify_stream(Engine(99, 17), base)
+    with pytest.raises(RuntimeError):
+        verify_stream(Engine(13, 17, stream_logprobs=[{13: -0.5, 21: -3.0}, {17: -0.05, 21: -3.0}]), base)
 
 
 def test_speculative_config_matches_run_horizons():
