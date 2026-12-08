@@ -79,7 +79,6 @@ class Evaluator:
         if any(len(ids) != 1 for ids in labels):
             raise ValueError("Expected single-token GPT-2 labels")
         self.labels = [ids[0] for ids in labels]
-        self.mc_params = SamplingParams(temperature=0, max_tokens=1, logprob_token_ids=self.labels)
         self.gen_params = SamplingParams(temperature=0, max_tokens=run.generation_tokens, stop=["Question:"],
                                          allowed_token_ids=list(range(len(self.tokenizer))))
 
@@ -95,8 +94,7 @@ class Evaluator:
         if name == "mmlu":
             prompt = prefixes[doc["subject"]] + mmlu_question(doc)
             ids = self.encode(prompt)
-            result, = self.generate([ids[-(self.run.context - 1):]], self.mc_params)
-            values = [result.outputs[0].logprobs[0][i].logprob for i in self.labels]
+            values = self.label_logprobs(prompt, zip("ABCD", self.labels, strict=True))
             best = max(range(4), key=values.__getitem__)
             return dict(correct=best == doc["answer"], predicted=best, gold=doc["answer"], scores=values,
                         subject=doc["subject"], prompt_tokens=len(ids))
@@ -109,6 +107,36 @@ class Evaluator:
             raise ValueError("Missing GSM8K reference answer")
         return dict(correct=predicted == gold, predicted=predicted, gold=gold, text=out.text,
                     finish_reason=out.finish_reason, prompt_tokens=len(ids))
+
+    def label_logprobs(self, prompt, letter_ids):
+        # Scored through prompt logprobs of each label appended to the prompt:
+        # the pinned speculative-decoding runtime computes prompt logprobs from
+        # the returned hidden rows (row-faithful), while sampled `logprob_token_ids`
+        # requests return an empty logprobs list on the spec path (the rejection
+        # sampler only gathers a top-k window). The appended label is the prompt's
+        # own next token at the final position, so its logprob is always present.
+        prefix = self.encode(prompt.rstrip())
+        prompts, starts = [], []
+        for letter, token in letter_ids:
+            ids = self.encode(prompt + " " + letter)
+            if ids[:len(prefix)] != prefix or len(ids) == len(prefix):
+                raise ValueError("Ambiguous or empty continuation")
+            start = len(prefix)
+            if start == 0:
+                ids = [self.tokenizer.eos_token_id] + ids
+                start = 1
+            trim = max(0, len(ids) - self.run.context + 1)
+            if start <= trim:
+                raise ValueError("Continuation exceeds context")
+            starts.append(start - trim)
+            prompts.append(ids[trim:])
+        params = self.params(temperature=0, max_tokens=1, detokenize=False,
+                             prompt_logprobs=1)
+        scores = []
+        for ids, start, result in zip(prompts, starts, self.generate(prompts, params), strict=True):
+            continuation = list(zip(result.prompt_logprobs[start:], ids[start:], strict=True))
+            scores.append(sum(entry[token].logprob for entry, token in continuation))
+        return scores
 
     def likelihood(self, name, doc):
         context, choices, gold = likelihood_question(name, doc)

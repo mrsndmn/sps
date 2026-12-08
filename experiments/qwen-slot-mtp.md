@@ -47,3 +47,8 @@ None yet.
   gate compares the speculative engine against the base-alone engine served by
   the same runtime: strict on well-conditioned positions and the greedy stream,
   top-1 identity plus a 3.0 logprob band at the first position.
+- 2026-12-08: The pinned runtime ignores sampled `logprob_token_ids` under
+  speculative decoding (the rejection sampler only gathers top-k windows), so
+  the first MTP evals crashed at mmlu scoring; mmlu labels are now scored as
+  prompt-logprobs continuations, the same row-faithful path the likelihood
+  tasks already used successfully.
