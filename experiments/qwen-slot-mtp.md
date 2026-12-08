@@ -25,9 +25,20 @@ its parent quality (2.519/2.510 before); deeper horizons improved massively
 from ~9.8-10.8 NLL to 4.3-5.8 NLL, with top-1 accuracy rising from ~2-3% to
 10-25%.
 
+Self-speculative serving evals completed for both arms: the parity gate passed
+in MLSpace (position-0 top-1 identity, greedy stream identical to the
+base-alone engine, deltas within the band), all five paper benchmarks scored,
+and both arms speed up decoding over the base-alone engine: q_sps 1.22x,
+qkv_sps 1.35x tokens per second with 47%/54% draft acceptance. Benchmark
+scores equal the base verifier's within bf16 noise, as designed.
+
 # Conclusions
 
-None yet.
+The frozen-backbone MTP design works end to end: one checkpoint serves as both
+drafter and verifier, benchmark scores match base Qwen3 within numeric noise,
+and the slot projections draft with 47-54% acceptance for a 1.2-1.35x speedup.
+The qkv_sps arm verifies faster than q_sps (higher acceptance at every
+horizon, consistent with its lower heldout NLL).
 
 # Changelog
 
@@ -52,3 +63,6 @@ None yet.
   the first MTP evals crashed at mmlu scoring; mmlu labels are now scored as
   prompt-logprobs continuations, the same row-faithful path the likelihood
   tasks already used successfully.
+- 2026-12-09: Both self-speculative evals completed — parity gate passed, all
+  five benchmarks scored, q_sps 1.22x / qkv_sps 1.35x tokens per second over
+  the base-alone engine.
