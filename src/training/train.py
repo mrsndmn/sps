@@ -393,6 +393,7 @@ def main(cfg: DictConfig):
     decay_start_tokens = cfg.training.max_tokens - cfg.scheduler.lr_decay_tokens if cfg.scheduler.decay_lr else None
 
     # Re-initialize checkpoint manager now that we have tokens_per_iter and decay_start_tokens
+    comparison_step = pending_milestone_step(cfg.get("comparison_tokens"), tokens_per_iter, 0)
     checkpoint_manager = CheckpointManager(
         out_dir=out_dir,
         save_every=cfg.training.save_every,
@@ -400,6 +401,8 @@ def main(cfg: DictConfig):
         decay_start_tokens=decay_start_tokens,
         tokens_per_iter=tokens_per_iter,
         rolling_save_every=cfg.training.rolling_save_every,
+        total_tokens=int(cfg.training.max_tokens),
+        pinned_tokens=() if comparison_step is None else (comparison_step * tokens_per_iter,),
     )
     # On resume, restore last_save_tokens and pre-decay state from the loaded checkpoint
     if cfg.training.init_from == 'resume' and checkpoint is not None:

@@ -6,6 +6,7 @@ from torch.nn import functional as F
 from orchestration import experiment_suite as e
 from experiments import ar_sps_config as c
 from modeling.models.sps.pretrained import PretrainedSPS
+from training.checkpoint_files import write_milestone
 
 
 def load_model(recipe, device):
@@ -65,12 +66,10 @@ def nll(model, data, device):
     return values
 
 
-def save(path, model, optimizer, step, best, stage, plan):
-    temporary = path.with_suffix('.tmp')
-    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
-                    best=best, stage=stage, plan=plan, design_signature=e.SUITE,
-                    source=c.family_config.MODEL, revision=c.family_config.REVISION), temporary)
-    temporary.replace(path)
+def save(root, names, model, optimizer, step, best, stage, plan):
+    write_milestone(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
+                         best=best, stage=stage, plan=plan, design_signature=e.SUITE,
+                         source=c.family_config.MODEL, revision=c.family_config.REVISION), root, names)
 
 
 def restore(path, model, device):

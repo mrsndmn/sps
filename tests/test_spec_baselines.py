@@ -261,7 +261,9 @@ def test_completed_resume_recovers_final_checkpoint_idempotently(tmp_path):
         restored=torch.load(final,weights_only=False)
         assert restored['step']==e.spec_baselines.family_config.BASELINE_STEPS
         torch.testing.assert_close(restored['model']['weight'],state['model']['weight'])
-    final.unlink()
+        # The final name holds the file; the resume cursor only points at it.
+        assert (tmp_path/'latest.pt').is_symlink() and (tmp_path/'latest.pt').resolve()==final
+    final.unlink();(tmp_path/'latest.pt').unlink()
     state.update(step=e.spec_baselines.family_config.BASELINE_STEPS-1,tokens=(e.spec_baselines.family_config.BASELINE_STEPS-1)*e.spec_baselines.family_config.BASELINE_STEP_TOKENS)
     torch.save(state,tmp_path/'latest.pt')
     with pytest.raises(RuntimeError,match='incomplete'):finalize_checkpoint(tmp_path,exp,'sig',identity)

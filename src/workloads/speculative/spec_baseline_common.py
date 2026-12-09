@@ -7,6 +7,7 @@ from orchestration import experiment_suite as e
 from workloads.speculative.mtp_common import load_reference, file_sha256, shifted_targets, validate_evaluation_inputs
 from modeling.models.sps.mtp import SPSMTP
 from modeling.spec_baselines import MedusaHeads, TinyAR, TinyARConfig
+from training.checkpoint_files import link_alias
 
 
 class MedusaTraining(nn.Module):
@@ -100,6 +101,8 @@ def finalize_checkpoint(dest,exp,signature,identity):
     if validate_resume(state,signature,identity)!=spec_baselines.family_config.BASELINE_STEPS or state.get('recipe')!=exp.recipe:
         raise RuntimeError('Cannot finalize incomplete or incompatible baseline checkpoint')
     final=dest/'draft_final.pt';temporary=final.with_suffix('.tmp')
-    shutil.copyfile(latest,temporary)
-    temporary.replace(final)
+    if not final.exists():
+        shutil.copyfile(latest,temporary)
+        temporary.replace(final)
+    link_alias(final,latest)
     return final

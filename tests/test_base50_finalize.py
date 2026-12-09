@@ -19,8 +19,8 @@ with patch.object(t,'save',crash):
     except OSError: pass
     else: raise AssertionError('save failure swallowed')
 assert not (root/'trained.json').exists()
-def save(path,model,opt,step,best,stage,plan):
-    path.write_text(json.dumps(dict(step=step,stage=stage)))
+def save(root,names,model,opt,step,best,stage,plan):
+    (root/'final.pt').write_text(json.dumps(dict(step=step,stage=stage,names=names)))
 with patch.object(t,'save',save):
     t.finalize(root,None,None,50000,1.,False,plan)
 assert json.loads((root/'final.pt').read_text())['step']==50000

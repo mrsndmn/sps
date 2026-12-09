@@ -16,6 +16,7 @@ from experiments import mtp
 from orchestration import experiment_suite as e
 from workloads.speculative.mtp_common import TokenSequences, load_mtp, shifted_targets, sequence_starts
 from workloads.pilot.pilot_run import write_json
+from training.checkpoint_files import link_alias
 
 
 def adaptation_loss(logits, targets, *, all_horizons=False):
@@ -47,7 +48,7 @@ def optimizer_groups(model):
             for (lr,decay),params in groups.items()]
 
 
-def save_checkpoint(path, model, optimizer, step, signature, *, training_inputs=None):
+def save_checkpoint(path, model, optimizer, step, signature, *, training_inputs=None, aliases=()):
     temporary=path.with_suffix('.tmp')
     state=dict(new_embeddings=model.new_embeddings.detach().cpu(), optimizer=optimizer.state_dict(),
         step=step, tokens=step*mtp.family_config.MTP_STEP_TOKENS,horizons=model.horizons,
@@ -55,6 +56,7 @@ def save_checkpoint(path, model, optimizer, step, signature, *, training_inputs=
     if mtp.family_config.MTP_UNFREEZE:state['backbone']=model.reference.state_dict()
     torch.save(state,temporary)
     temporary.replace(path)
+    for alias in aliases:link_alias(path,alias)
 
 
 def main():
@@ -154,10 +156,11 @@ def main():
                 from workloads.speculative.mtp_evaluate import horizon_metrics
                 with torch.no_grad(): metrics=horizon_metrics(model,device)
                 record(dict(event='validation',step=step+1,tokens=(step+1)*mtp.family_config.MTP_STEP_TOKENS,metrics=metrics))
-                save_checkpoint(checkpoint,model,optimizer,step+1,signature,training_inputs=inputs)
                 if step+1==steps:
-                    save_checkpoint(dest/'adaptation_final.pt',model,optimizer,step+1,signature,training_inputs=inputs)
+                    save_checkpoint(dest/'adaptation_final.pt',model,optimizer,step+1,signature,training_inputs=inputs,aliases=[checkpoint])
                     write_json(dest/'quality-after.json',metrics)
+                else:
+                    save_checkpoint(checkpoint,model,optimizer,step+1,signature,training_inputs=inputs)
             dist.barrier(); model.train()
         if time.monotonic()-initial>e.MAX_HOURS*3600:
             raise TimeoutError('Adaptation exceeded selected training cap')

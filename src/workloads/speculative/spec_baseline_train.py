@@ -9,6 +9,7 @@ from orchestration import experiment_suite as e
 from workloads.speculative.mtp_common import TokenSequences,sequence_starts
 from workloads.speculative.spec_baseline_common import construct,identities,restore,trainable_state,loss_for,validate_resume,finalize_checkpoint
 from workloads.pilot.pilot_run import write_json
+from training.checkpoint_files import write_milestone
 
 
 @torch.no_grad()
@@ -53,11 +54,9 @@ def main():
     def record(row):
         if rank==0:
             with (dest/'metrics.jsonl').open('a') as f:f.write(json.dumps(row)+'\n')
-    def save(step,name):
-        path=dest/name;tmp=path.with_suffix('.tmp')
-        torch.save(dict(recipe=exp.recipe,model=trainable_state(model,exp.recipe),optimizer=optimizer.state_dict(),
-            step=step,tokens=step*spec_baselines.family_config.BASELINE_STEP_TOKENS,design_signature=signature,**identity),tmp)
-        tmp.replace(path)
+    def save(step,names):
+        write_milestone(dict(recipe=exp.recipe,model=trainable_state(model,exp.recipe),optimizer=optimizer.state_dict(),
+            step=step,tokens=step*spec_baselines.family_config.BASELINE_STEP_TOKENS,design_signature=signature,**identity),dest,names)
     if not a.probe and step0==0:
         if rank==0:record(dict(event='validation',step=0,ce=validation(model,exp,device)))
         dist.barrier()
@@ -83,7 +82,7 @@ def main():
             dist.barrier()
             if rank==0:
                 record(dict(event='validation',step=step+1,ce=validation(model,exp,device)))
-                save(step+1,'latest.pt')
+                save(step+1,['draft_final.pt','latest.pt'] if step+1==steps else ['latest.pt'])
             dist.barrier()
         if time.monotonic()-start>spec_baselines.family_config.BASELINE_MAX_HOURS*3600:raise TimeoutError('Baseline training time cap')
     if not a.probe and rank==0:finalize_checkpoint(dest,exp,signature,identity)

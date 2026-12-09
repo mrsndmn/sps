@@ -15,15 +15,14 @@ from workloads.instruction.instruct_common import load_model, load_teacher, loss
 from experiments import sched_config as schedule
 from data.instruct_data import rows
 from orchestration.mlspace_launch import store_json
+from training.checkpoint_files import milestone_names, write_milestone
 
 
-def save(path, model, optimizer, step, best, stage, plan):
-    temporary = path.with_suffix('.tmp')
-    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
+def save(root, names, model, optimizer, step, best, stage, plan):
+    write_milestone(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
         best=best, stage=stage, plan=plan, design_signature=sc.signature(), source=c.family_config.MODEL,
         revision=c.family_config.REVISION, experiment=ACTIVE_EXPERIMENT.__dict__,
-        source_suite=schedule.family_config.SOURCE_SUITE), temporary)
-    temporary.replace(path)
+        source_suite=schedule.family_config.SOURCE_SUITE), root, names)
 
 
 def restore(path, model, device):
@@ -41,16 +40,6 @@ def optimizer_for(model, embedding_only):
     return torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                             lr=c.family_config.EMBED_LR if embedding_only else c.family_config.FULL_LR,
                             betas=c.family_config.BETAS, weight_decay=0. if embedding_only else c.family_config.WEIGHT_DECAY)
-
-
-def save_progress(root, model, optimizer, step, best, frozen, plan):
-    # Publish the resumable progress cursor only after its milestone artifacts.
-    # A failed final save must leave latest at the previous completed interval.
-    if step == plan['stage_steps']:
-        save(root/'stage_endpoint.pt', model, optimizer, step, best, frozen, plan)
-    if step == plan['steps']:
-        save(root/'final.pt', model, optimizer, step, best, frozen, plan)
-    save(root/'latest.pt', model, optimizer, step, best, frozen, plan)
 
 
 def main():
@@ -145,10 +134,11 @@ def main():
             if rank == 0:
                 validation_result = nll(model, validation, device)
                 score = validation_result['nll']
-                if score < best:
+                improved = score < best
+                if improved:
                     best = score
-                    save(root/('embedding_best.pt' if frozen else 'best.pt'), model, optimizer, step+1, best, frozen, plan)
-                save_progress(root, model, optimizer, step+1, best, frozen, plan)
+                save(root, milestone_names(step+1, improved, frozen, steps=steps, transition=transition),
+                     model, optimizer, step+1, best, frozen, plan)
                 with (root/'metrics.jsonl').open('a') as handle:
                     handle.write(json.dumps(dict(step=step+1, examples=(step+1)*c.family_config.GLOBAL_BATCH,
                                                  val_nll=score, val_by_mode=validation_result['by_mode'],

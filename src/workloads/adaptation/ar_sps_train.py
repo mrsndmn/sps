@@ -15,6 +15,7 @@ from experiments import ar_sps_config as c
 from workloads.adaptation.ar_sps_common import load_model, load_teacher, loss, nll, save, restore, read_plan
 from data.ar_sps_data import rows
 from orchestration.mlspace_launch import store_json
+from training.checkpoint_files import milestone_names
 
 
 def optimizer_for(model, embedding_only):
@@ -103,14 +104,11 @@ def main():
             dist.barrier()
             if rank == 0:
                 score = float(np.mean(nll(model, validation, device)))
-                if score < best:
+                improved = score < best
+                if improved:
                     best = score
-                    save(root/('embedding_best.pt' if frozen else 'best.pt'), model, optimizer, step+1, best, frozen, plan)
-                save(root/'latest.pt', model, optimizer, step+1, best, frozen, plan)
-                if step+1 == transition:
-                    save(root/'stage_endpoint.pt', model, optimizer, step+1, best, frozen, plan)
-                if step+1 == steps:
-                    save(root/'final.pt', model, optimizer, step+1, best, frozen, plan)
+                save(root, milestone_names(step+1, improved, frozen, steps=steps, transition=transition),
+                     model, optimizer, step+1, best, frozen, plan)
                 with (root/'metrics.jsonl').open('a') as handle:
                     handle.write(json.dumps(dict(step=step+1, tokens=(step+1)*c.family_config.GLOBAL_BATCH*c.family_config.CONTEXT,
                                                  val_nll=score, rank_zero_train_loss=total,

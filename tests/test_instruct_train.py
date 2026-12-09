@@ -123,7 +123,7 @@ def test_checkpoint_provenance_and_stage_metadata(tmp_path, monkeypatch):
     optimizer = torch.optim.AdamW([model.prediction], lr=.01)
     plan = dict(steps=8, stage_steps=2, design_signature='signature')
     path = tmp_path/'checkpoint.pt'
-    common.save(path, model, optimizer, 2, 3.5, True, plan)
+    common.save(tmp_path, ['checkpoint.pt'], model, optimizer, 2, 3.5, True, plan)
     restored = tiny('qwen3')
     state = common.restore(path, restored, torch.device('cpu'))
     assert state['plan'] == plan and state['stage'] is True and state['step'] == 2
@@ -131,7 +131,7 @@ def test_checkpoint_provenance_and_stage_metadata(tmp_path, monkeypatch):
         torch.testing.assert_close(restored.state_dict()[name], value)
     with pytest.raises(RuntimeError, match='final training'):
         common.validate_final(path, plan)
-    common.save(path, model, optimizer, 8, 3.5, False, plan)
+    common.save(tmp_path, ['checkpoint.pt'], model, optimizer, 8, 3.5, False, plan)
     common.validate_final(path, plan)
     monkeypatch.setattr(common, 'configuration', lambda: SimpleNamespace(MODEL='test/model', REVISION='different'))
     with pytest.raises(RuntimeError, match='provenance'):
@@ -161,17 +161,18 @@ def test_optimizer_transition_unfreezes_backbone_and_checkpointed_gradients(fami
 
 
 def test_final_checkpoint_failure_does_not_advance_resume_cursor(tmp_path, monkeypatch):
-    from workloads.instruction import instruct_train as train
-    names = []
-    def interrupted(path, *args):
-        names.append(path.name)
-        if path.name == 'final.pt':
-            raise OSError('simulated interruption')
-    monkeypatch.setattr(train, 'save', interrupted)
+    from types import SimpleNamespace
+    from workloads.instruction import instruct_common as common
+    from training.checkpoint_files import milestone_names
+    monkeypatch.setattr(common, 'configuration', lambda: SimpleNamespace(MODEL='test/model', REVISION='pinned'))
+    plan = {'steps': 4, 'stage_steps': 1}
+    (tmp_path/'latest.pt').write_text('previous interval')
+    def interrupted(state, path):
+        raise OSError('simulated interruption')
+    monkeypatch.setattr(torch, 'save', interrupted)
+    names = milestone_names(4, True, False, steps=4, transition=1)
+    model = torch.nn.Linear(1, 1)
     with pytest.raises(OSError):
-        train.save_progress(tmp_path, None, None, 4, 1., False, {'steps': 4, 'stage_steps': 1})
-    assert names == ['final.pt']
-    names.clear()
-    monkeypatch.setattr(train, 'save', lambda path, *args: names.append(path.name))
-    train.save_progress(tmp_path, None, None, 4, 1., False, {'steps': 4, 'stage_steps': 1})
-    assert names == ['final.pt', 'latest.pt']
+        common.save(tmp_path, names, model, torch.optim.SGD(model.parameters(), lr=0.1), 4, 1., False, plan)
+    assert (tmp_path/'latest.pt').read_text() == 'previous interval'
+    assert not (tmp_path/'final.pt').exists()

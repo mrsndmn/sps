@@ -18,6 +18,7 @@ from workloads.instruction.instruct_common import load_model
 from orchestration.mlspace_launch import store_json
 from workloads.readout.real_readout_model import RealReadoutMTP
 from workloads.serving.vllm_sps_train import labels_for, matches_schedule, optimizer_for, restore_optimizer, validation
+from training.checkpoint_files import write_milestone
 
 
 def parent():
@@ -57,12 +58,6 @@ def audit_readout(model, example, device):
         model.backend = c.family_config.BACKEND
         model.backbone.set_attn_implementation("sps_flex_attention")
         model.train()
-
-
-def atomic_save(path, record):
-    temporary = path.with_suffix(".tmp")
-    torch.save(record, temporary)
-    temporary.replace(path)
 
 
 def resume_audit(state, split):
@@ -157,9 +152,7 @@ def main():
                                   global_batch=c.family_config.GLOBAL_BATCH, training_steps=steps,
                                   horizons=c.family_config.HORIZONS,
                                   parent=str(run.PARENT), readout_audit=dict(audit), val_horizon_ce=score)
-                    if step+1 == end:
-                        atomic_save(root / ("stage_endpoint.pt" if frozen else "final.pt"), record)
-                    atomic_save(latest, record)
+                    write_milestone(record, root, ["latest.pt", "stage_endpoint.pt" if frozen else "final.pt"])
                     with (root / "metrics.jsonl").open("a") as stream:
                         stream.write(json.dumps(dict(step=step+1, val_horizon_ce=score))+"\n")
                 dist.barrier()

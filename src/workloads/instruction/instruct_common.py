@@ -6,6 +6,8 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from training.checkpoint_files import write_milestone
+
 
 def configuration():
     from experiments import instruct_config
@@ -109,14 +111,12 @@ def nll(model, data, device):
     return dict(nll=summed/count, tokens=count, by_mode={k: dict(v, nll=v['loss_sum']/v['tokens']) for k,v in modes.items()}, per_example=examples)
 
 
-def save(path, model, optimizer, step, best, stage, plan):
+def save(root, names, model, optimizer, step, best, stage, plan):
     from orchestration import experiment_suite as e
     c = configuration()
-    temporary = path.with_suffix('.tmp')
-    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
-                    best=best, stage=stage, plan=plan, design_signature=e.SUITE,
-                    source=c.MODEL, revision=c.REVISION), temporary)
-    temporary.replace(path)
+    write_milestone(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), step=step,
+                         best=best, stage=stage, plan=plan, design_signature=e.SUITE,
+                         source=c.MODEL, revision=c.REVISION), root, names)
 
 
 def restore(path, model, device):

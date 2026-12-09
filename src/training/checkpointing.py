@@ -1,13 +1,17 @@
 """Checkpoint management for training."""
 
 import os
+from itertools import combinations
 from pathlib import Path
 import re
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Iterable, Optional, Tuple
 import torch
 
 
 _CHECKPOINT_RE = re.compile(r"^ckpt_tokens_(\d+)(?:_(?:pre_decay|final))?\.pt$")
+
+# Real checkpoint files kept per run, the final one included.
+MAX_CHECKPOINTS = 8
 
 # Single rolling resume checkpoint, overwritten frequently (every
 # ``rolling_save_every`` tokens) during the pre-decay phase so a crash loses at
@@ -43,6 +47,69 @@ def parse_checkpoint_tokens(path: str | os.PathLike[str]) -> int | None:
 def is_final_checkpoint_path(path: str | os.PathLike[str]) -> bool:
     """Return whether a named checkpoint is a final checkpoint."""
     return "_final" in Path(path).name
+
+
+def _is_plain_snapshot(path: Path) -> bool:
+    return not is_final_checkpoint_path(path) and "_pre_decay" not in path.name
+
+
+def keep_evenly_spaced(tokens, count, anchors, end):
+    """The ``count`` token counts of ``tokens`` that make 0, ``anchors``, the kept counts
+    and ``end`` spaced most evenly.
+
+    Anchors are token counts that are kept regardless of the budget and take part in the
+    spacing; ``count`` bounds the kept counts, anchors included.
+    """
+    tokens = sorted(set(tokens))
+    anchors = set(anchors)
+    forced = [token for token in tokens if token in anchors]
+    count = max(count, len(forced))
+    if count >= len(tokens):
+        return tokens
+    mean = end / (count + len(anchors - set(tokens)) + 1)
+    free = [token for token in tokens if token not in anchors]
+    best = None
+    for extra in combinations(free, count - len(forced)):
+        chosen = sorted(forced + list(extra))
+        gaps = [right - left for left, right in zip((0, *chosen), (*chosen, end))]
+        score = sum((gap - mean) ** 2 for gap in gaps)
+        if best is None or score < best[0]:
+            best = (score, chosen)
+    return best[1]
+
+
+def surplus_snapshots(out_dir, limit, end=None, pinned=()):
+    """Checkpoint files to delete so that at most ``limit`` real ones remain in ``out_dir``.
+
+    The final and pre-decay checkpoints, the ``pinned`` token counts and the newest plain
+    snapshot always stay; among the other plain snapshots the evenly spaced ones stay.
+    ``end`` is the token count the run ends at while no final checkpoint exists.
+    """
+    named = named_checkpoint_paths(out_dir, include_final=True)
+    rolling = Path(out_dir) / ROLLING_CHECKPOINT_NAME
+    fixed = [path for path in named if not _is_plain_snapshot(path)]
+    plain = [path for path in named if _is_plain_snapshot(path)]
+    final = next((path for path in fixed if is_final_checkpoint_path(path)), None)
+    surplus = [rolling] if final is not None and rolling.exists() else []
+    anchors = {parse_checkpoint_tokens(path) for path in fixed if path is not final}
+    anchors.update(pinned)
+    if plain:
+        anchors.add(parse_checkpoint_tokens(plain[-1]))
+    if final is not None:
+        end = parse_checkpoint_tokens(final)
+    room = limit - len(fixed) - int(rolling.exists() and final is None)
+    if end is not None:
+        kept = set(keep_evenly_spaced([parse_checkpoint_tokens(path) for path in plain], room, anchors, end))
+        surplus += [path for path in plain if parse_checkpoint_tokens(path) not in kept]
+    return surplus
+
+
+def prune_snapshots(out_dir, limit, end=None, pinned=()):
+    """Delete the surplus checkpoint files of a run and return them."""
+    surplus = surplus_snapshots(out_dir, limit, end=end, pinned=pinned)
+    for path in surplus:
+        path.unlink()
+    return surplus
 
 
 def _checkpoint_sort_priority(path: Path) -> int:
@@ -102,11 +169,16 @@ class CheckpointManager:
         master_process: Whether this is the master process (only master saves)
         decay_start_tokens: Token count when LR decay starts (optional)
         tokens_per_iter: Tokens processed per iteration (optional)
+        rolling_save_every: Rolling resume cadence in tokens (optional)
+        max_checkpoints: Real checkpoint files kept per run
+        total_tokens: Token count the run is planned to end at
+        pinned_tokens: Token counts of snapshots that must never be pruned
     """
-    
+
     def __init__(self, out_dir: str, save_every: int, master_process: bool = True,
                  decay_start_tokens: Optional[int] = None, tokens_per_iter: Optional[int] = None,
-                 rolling_save_every: Optional[int] = None):
+                 rolling_save_every: Optional[int] = None, max_checkpoints: int = MAX_CHECKPOINTS,
+                 total_tokens: Optional[int] = None, pinned_tokens: Iterable[int] = ()):
         self.out_dir = out_dir
         self.save_every = save_every
         self.master_process = master_process
@@ -114,6 +186,9 @@ class CheckpointManager:
         self.saved_pre_decay_checkpoint = False
         self.decay_start_tokens = decay_start_tokens
         self.tokens_per_iter = tokens_per_iter
+        self.max_checkpoints = max_checkpoints
+        self.total_tokens = total_tokens
+        self.pinned_tokens = frozenset(pinned_tokens)
         # Rolling resume checkpoint cadence (tokens). None disables it.
         self.rolling_save_every = rolling_save_every
         self.last_rolling_save_tokens = 0
@@ -248,6 +323,7 @@ class CheckpointManager:
             else:
                 print(f"Saving checkpoint to {ckpt_path} (tokens: {tokens_seen:,})")
             torch.save(checkpoint, ckpt_path)
+            self.prune()
 
         if is_pre_decay:
             self.saved_pre_decay_checkpoint = True
@@ -259,7 +335,12 @@ class CheckpointManager:
             self.last_save_tokens = tokens_seen
 
         return ckpt_path
-    
+
+    def prune(self):
+        """Delete the checkpoint files above ``max_checkpoints``; return them."""
+        return prune_snapshots(self.out_dir, self.max_checkpoints,
+                               end=self.total_tokens, pinned=self.pinned_tokens)
+
     def _explicit_checkpoint_candidates(self, checkpoint_path: str) -> list[Path]:
         requested = Path(checkpoint_path)
         bases = [requested] if requested.is_absolute() else [requested, Path(self.out_dir) / requested]

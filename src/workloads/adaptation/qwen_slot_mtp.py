@@ -18,6 +18,7 @@ from modeling.models.sps.slot import attach_slot_projections
 from workloads.adaptation.qwen_slot import dataset, export
 from workloads.evaluation.paper_benchmarks import digest, write_json
 from workloads.serving.vllm_sps_model import QwenSPSMTP, horizon_targets
+from training.checkpoint_files import link_alias
 
 
 def load_slot_model(run: SlotMTPRun, device):
@@ -373,7 +374,7 @@ def train(run: SlotMTPRun, work):
                 score = validation(mtp, val_rows, run, device)
                 if score < best:
                     best = score
-                save(work / "latest.pt", step + 1)
+                save(work / ("final.pt" if step + 1 == steps else "latest.pt"), step + 1)
                 with (work / "metrics.jsonl").open("a") as stream:
                     stream.write(
                         json.dumps(
@@ -409,7 +410,10 @@ def train(run: SlotMTPRun, work):
         drifted = real_path_drift(mtp, pristine)
         if drifted:
             raise RuntimeError(f"Real path drifted during MTP adaptation: {drifted[:3]}")
-        save(work / "final.pt", steps)
+        if not (work / "final.pt").exists():
+            # A resume at the last step skips the milestone that writes final.pt.
+            save(work / "final.pt", steps)
+        link_alias(work / "final.pt", work / "latest.pt")
         with torch.no_grad():
             heldout = horizon_quality(mtp, dataset(run, "test"), run, device)
         write_json(work / "heldout.json", heldout)

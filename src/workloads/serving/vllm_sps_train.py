@@ -17,6 +17,7 @@ from workloads.serving import vllm_sps_common as common
 from experiments import vllm_sps_config as c
 from orchestration.mlspace_launch import store_json
 from workloads.serving.vllm_sps_model import horizon_targets
+from training.checkpoint_files import milestone_names, write_milestone
 
 
 def labels_for(row, device):
@@ -123,9 +124,8 @@ def main():
     accumulation = c.family_config.GLOBAL_BATCH // world
     times = {"embedding": [], "full": []}
 
-    def save(path, step):
-        temporary = path.with_suffix(".tmp")
-        torch.save(
+    def save(names, step):
+        write_milestone(
             {
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -140,9 +140,9 @@ def main():
                 "source": c.family_config.MODEL,
                 "revision": c.family_config.REVISION,
             },
-            temporary,
+            root,
+            names,
         )
-        temporary.replace(path)
 
     for step in range(start, steps):
         if step == transition:
@@ -205,12 +205,10 @@ def main():
             dist.barrier()
             if rank == 0:
                 score = validation(model, heldout, device)
-                if score < best:
+                improved = score < best
+                if improved:
                     best = score
-                    save(
-                        root / ("embedding_best.pt" if frozen else "best.pt"), step + 1
-                    )
-                save(root / "latest.pt", step + 1)
+                save(milestone_names(step + 1, improved, frozen, steps=steps), step + 1)
                 with (root / "metrics.jsonl").open("a") as stream:
                     stream.write(
                         json.dumps(
@@ -237,7 +235,9 @@ def main():
             }
             store_json(root / "probe.json", probe)
     elif rank == 0:
-        save(root / "final.pt", steps)
+        if not (root / "final.pt").exists():
+            # A resume at the last step skips the milestone that writes final.pt.
+            save(["final.pt", "latest.pt"], steps)
         # Export the final checkpoint; ordinary and speculative SPS share it.
         common.export(model, root / "hf")
         store_json(

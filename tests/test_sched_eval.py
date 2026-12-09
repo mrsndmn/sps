@@ -110,7 +110,7 @@ def test_optimizer_and_model_resume_follow_same_lr_trajectory(tmp_path,monkeypat
         for group in o.param_groups:group['lr']=r.sc.learning_rate('continued_ar',step,plan)
         o.zero_grad();m.backbone(x).square().sum().backward();o.step()
     for i in range(4):advance(model,opt,i)
-    path=tmp_path/'latest.pt';r.save(path,model,opt,4,1.,False,plan)
+    path=tmp_path/'latest.pt';r.save(tmp_path,['latest.pt'],model,opt,4,1.,False,plan)
     resumed=Model();state=r.restore(path,resumed,'cpu');resumed_opt=r.optimizer_for(resumed,False)
     resumed_opt.load_state_dict(state['optimizer'])
     for i in range(4,8):advance(model,opt,i);advance(resumed,resumed_opt,i)
