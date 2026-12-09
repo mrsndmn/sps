@@ -147,6 +147,54 @@ Faster non-thinking decoding co-occurs with shorter outputs and higher draft acc
 
 No quality-preserving acceleration claim follows from this pilot. SPS-MTP thinking accuracy is 63\%, versus 70\% for the same SPS verifier without speculation; its non-thinking accuracy is 59\%, versus 55\%. For AR/EAGLE-3 the corresponding accuracies are 62/62\% and 57/63\%. Thinking output-cap rates are 13/18\% for SPS/SPS-MTP and 24/26\% for AR/EAGLE-3; non-thinking cap rates are 1/1\% and 7/5\%, respectively. Mode-dependent sampling, a small fixed question set and output truncation limit the quality interpretation. A fixed-length decode study, repeated quality seeds, broader tasks and a same-verifier comparison of draft methods remain separate follow-up experiments.
 
+\section{Slot-projection MTP with a frozen backbone}\label{app:slot-mtp}
+The two slot-projection arms of the base Qwen3-1.7B-Base family replace the query ($q$-SPS) or query/key/value ($qkv$-SPS) projections with frozen \emph{real} and trainable \emph{slot} copies. For multi-token prediction we interleave four horizon rows per real-token row and keep the backbone, including every real projection, bitwise frozen for the entire run: the first stage trains only the new horizon embeddings, the second trains only the SPS side (the prediction projection and the slot weights). A per-weight audit after training confirms the real-token path is unchanged.
+
+After 3,277 steps on eight A100s, held-out horizon NLL (nat/token) is 2.53/4.47/5.36/5.82 for $q$-SPS and 2.51/4.34/5.22/5.70 for $qkv$-SPS (horizons one through four). Horizon one held its parent quality (2.519/2.510 before adaptation).
+
+Because the real-token path is the base model by construction, one checkpoint serves as both the SPS drafter and its own base verifier in zero-window speculative decoding. Verification returns the real-row logits; the slot rows draft greedily through the SPS proposer with three speculative tokens. A greedy parity gate precedes the benchmark protocol: the first prefill position is numerically fragile in every realization of this model (single-token context; base vLLM versus plain transformers already diverges there), so that position requires top-1 identity plus a 3.0 logprob band, while later prefill positions and the generated stream must match the base-alone engine strictly. Both arms passed the gate in the evaluation jobs, with an identical first-position delta of $-1.32$ and identical greedy streams.
+
+Table~\ref{tab:slot-mtp-benchmarks} reports the full paper benchmark protocol on Qwen3-1.7B-Base for the slot-projection parents and the MTP arms. The MTP arms verify with the frozen base, so their scores track the base row within BF16 noise; the identical first four task scores of the two arms reflect the shared frozen verifier. The width-2 parents are the non-speculative slot-projection checkpoints, included for context.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Model & ARC-Easy & HellaSwag & LAMBADA & MMLU & GSM8K\\
+\midrule
+Qwen3-1.7B-Base & 68.90 & 66.45 & 65.36 & 62.53 & 63.53\\
+$q$-SPS (width 2) & 71.00 & 66.15 & 64.97 & 62.36 & 64.14\\
+$qkv$-SPS (width 2) & 71.00 & 66.10 & 64.54 & 62.58 & 64.52\\
+$q$-SPS MTP (self-speculative) & 68.39 & 66.41 & 65.15 & 62.45 & 63.46\\
+$qkv$-SPS MTP (self-speculative) & 68.39 & 66.41 & 65.15 & 62.45 & 63.68\\
+\bottomrule
+\end{tabular}
+\caption{Full paper benchmark protocol on Qwen3-1.7B-Base. The MTP arms are served self-speculatively with the frozen base as verifier. Percent accuracy (acc\_norm for ARC-Easy and HellaSwag); one GPU per evaluation job.}
+\label{tab:slot-mtp-benchmarks}
+\end{table}
+
+Table~\ref{tab:slot-mtp-serving} reports the decode sweep on one A100-SXM4-80GB per job, eager mode, one request at a time, against the base-alone engine served by the same runtime. $A_i$ is the share of draft rounds accepting the $i$-th proposal. $qkv$-SPS drafts better at every horizon, consistent with its lower held-out NLL, and reaches 1.35$\times$ tokens per second.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Model & Base tok/s & MTP tok/s & Speedup & Accept. & $A_1$ & $A_2$ & $A_3$\\
+\midrule
+$q$-SPS MTP & 46.73 & 56.88 & 1.22$\times$ & 47.2 & 73.3 & 46.6 & 21.6\\
+$qkv$-SPS MTP & 46.01 & 61.95 & 1.35$\times$ & 54.2 & 76.3 & 54.8 & 31.5\\
+\bottomrule
+\end{tabular}
+\caption{Self-speculative decode sweep versus the base-alone engine: greedy decoding, 128-token samples after two warmup requests. Accept. is the percentage of proposed tokens accepted; $A_i$ is the percentage of draft rounds accepting the $i$-th proposal.}
+\label{tab:slot-mtp-serving}
+\end{table}
+
+These speedups are modest relative to the earlier SPS-MTP pilot: this is a different, base-model family in eager mode without CUDA graphs, and the verifier equals the original Qwen3-1.7B-Base rather than a jointly adapted SPS model. The sweep is a short fixed-decode workload, not production throughput; the precision-sensitivity observations of Appendix~\ref{app:serving} apply here as well.
+
 \section{Fixed-weight DFlash mask ablation}\label{app:dflash-mask}
 We use the published five-layer DFlash-b16 drafter \citep{chen2026dflash} with
 the original \texttt{Qwen/Qwen3-4B} as the verifier. Both masks share
@@ -351,4 +399,4 @@ The observed acceptance gain is based on one training seed.
 \section{Evidence and draft scope}
 The code registries are the single source of experimental configuration. Base runs use \texttt{scripts/adaptation/ar\_sps\_config.py}; instruction, scheduling and continuation runs use the corresponding \texttt{instruct}, \texttt{sched} and \texttt{extend} configuration modules. Serving definitions, training, timing and aggregation use the \texttt{vllm\_sps} and \texttt{serving\_graphs} script families. Training and evaluation workers are separate. The accompanying draft README and Russian appendix notes list source paths, measured evidence locations and pinned serving revisions.
 
-This draft includes the shared-backbone vLLM MTP pilot, but excludes the earlier alternative speculative prototypes and the long base-training follow-up. The remaining full benchmark tables, complete model/data bibliography and publication-ready uncertainty analysis are not yet incorporated. The expanded correctness diagnostics are follow-up evaluation jobs; the serving throughput and quality tables retain the original BF16 measurements.
+This draft includes the shared-backbone vLLM MTP pilot and the frozen-backbone slot-projection MTP results, but excludes the earlier alternative speculative prototypes and the long base-training follow-up. The remaining full benchmark tables, complete model/data bibliography and publication-ready uncertainty analysis are not yet incorporated. The expanded correctness diagnostics are follow-up evaluation jobs; the serving throughput and quality tables retain the original BF16 measurements.

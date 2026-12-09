@@ -82,6 +82,11 @@ External artifacts root:
 - SPS-MTP training/export: `vllm-sps-qwen3/runs/out/qwen3_sps_mtp/` contains
   `trained.json`, `metrics.jsonl` and the final weights/export. AR/EAGLE use the
   original Qwen verifier; SPS/SPS-MTP share this final, jointly adapted verifier.
+- Frozen-backbone slot-projection MTP (base Qwen3-1.7B-Base):
+  `qwen3-base-slot-mtp-v1/{q_sps,qkv_sps}/eval/` contains `parity.json` (greedy
+  gate versus the base-alone engine), `evaluated.json` (full paper protocol)
+  and `serving.json` (base-vs-MTP sweep and spec counters); `train/` holds the
+  frozen-backbone audit and held-out horizon NLL.
 
 Serving definitions live in `src/experiments/vllm_sps_config.py`, `src/experiments/instruct_config.py`
 (sampling), `scripts/serving/vllm_sps_train.py`, `src/workloads/serving/vllm_sps_evaluate.py`, `scripts/serving/serving_benchmark.py`
