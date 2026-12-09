@@ -152,7 +152,8 @@ def main():
                                   global_batch=c.family_config.GLOBAL_BATCH, training_steps=steps,
                                   horizons=c.family_config.HORIZONS,
                                   parent=str(run.PARENT), readout_audit=dict(audit), val_horizon_ce=score)
-                    write_milestone(record, root, ["latest.pt", "stage_endpoint.pt" if frozen else "final.pt"])
+                    endpoint = "stage_endpoint.pt" if frozen else "final.pt"
+                    write_milestone(record, root, ["latest.pt"] + ([endpoint] if step+1 == end else []))
                     with (root / "metrics.jsonl").open("a") as stream:
                         stream.write(json.dumps(dict(step=step+1, val_horizon_ce=score))+"\n")
                 dist.barrier()
