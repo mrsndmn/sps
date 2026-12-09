@@ -184,8 +184,8 @@ def summary(plan):
         rows[family][entry["op"]][0] += 1
         rows[family][entry["op"]][1] += entry["size"]
     lines = []
-    for family, ops in sorted(rows.items(), key=lambda item: -sum(size for count, size in ops.values())):
-        cells = [f"{op} {count} ({size / 1e9:.1f} GB)" for op, (count, size) in sorted(ops.items())]
+    for family, groups in sorted(rows.items(), key=lambda item: -sum(size for count, size in item[1].values())):
+        cells = [f"{op} {count} ({size / 1e9:.1f} GB)" for op, (count, size) in sorted(groups.items())]
         lines.append(f"{family:38s} " + ", ".join(cells))
     linked = sum(entry["size"] for entry in plan["actions"] if entry["op"] == "link")
     unlinked = sum(entry["size"] for entry in plan["actions"] if entry["op"] == "unlink")

@@ -97,6 +97,21 @@ def test_apply_links_duplicates_and_refuses_changed_files(tmp_path):
         'best.pt', 'embedding_best.pt', 'final.pt', 'latest.pt', 'stage_endpoint.pt']
 
 
+def test_summary_lists_families_largest_first():
+    from orchestration.checkpoint_cleanup import summary
+
+    plan = dict(actions=[dict(op='link', path='small/run/latest.pt', size=2_000_000_000),
+                         dict(op='unlink', path='big/run/ckpt.pt', size=5_000_000_000),
+                         dict(op='unlink', path='big/run/ckpt_tokens_10.pt', size=5_000_000_000)],
+                kept=[dict(op='kept', path='big/run/best.pt', size=1_000_000_000)], unfinished=['big/run/other'])
+
+    lines = summary(plan).splitlines()
+
+    assert lines[0].startswith('big') and 'unlink 2 (10.0 GB)' in lines[0] and 'kept 1 (1.0 GB)' in lines[0]
+    assert lines[1].startswith('small') and 'link 1 (2.0 GB)' in lines[1]
+    assert 'delete 10.0 GB, replace by symlinks 2.0 GB' in lines[2] and 'unfinished folders skipped 1' in lines[2]
+
+
 def test_pinned_tokens_name_the_comparison_snapshot():
     pins = {str(Path(path).relative_to(COMMON_ROOT)): value for path, value in pinned_tokens().items()}
     assert pins['standard-8k/out/standard_8k_xl'] == (20_000_145_408,)
