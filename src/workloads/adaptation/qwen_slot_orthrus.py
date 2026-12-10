@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import time
+from datetime import timedelta
 
 import numpy as np
 import torch
@@ -204,7 +205,9 @@ def train(run, work):
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl")
+    # Across nodes the other ranks wait at barriers while rank zero checks the data
+    # and the kernels, which can outlast the default ten minutes.
+    dist.init_process_group("nccl", timeout=timedelta(hours=1))
     world = dist.get_world_size()
     if world != run.gpus or run.batch % run.gpus:
         raise ValueError("Unexpected batch topology")

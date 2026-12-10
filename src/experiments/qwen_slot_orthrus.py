@@ -21,6 +21,9 @@ FILES = tuple(
 )
 BATCH = 128
 EPOCHS = 2
+NODES = 8
+GPUS_PER_NODE = 4
+GPUS = NODES * GPUS_PER_NODE
 DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
 ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
 
@@ -28,20 +31,31 @@ ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
 @dataclass(frozen=True)
 class Phase:
     name: str
-    gpus: int
     steps: int
-    dependency: str | None
+    dependencies: tuple[str, ...]
     timeout_hours: float
     interval: int
     # A suffix opens a fresh output when a phase has to be repeated on new code.
     attempt: str = ""
+    # Several nodes split `gpus` evenly; one process is started per GPU.
+    nodes: int = 1
+    gpus: int = 8
 
 
-# The probe is repeated on the current code before the full run is allowed.
+# The probe is repeated on the current code across 8 instances of 4 GPUs before
+# the full run is allowed.
 PHASES = (
-    Phase("probe", 8, 8, None, 1.0, 50, attempt="-r2"),
-    Phase("short", 8, 300, "probe", 18.0, 50),
-    Phase("train", 8, EPOCHS * (471_952 // BATCH), "short", 96.0, 1000),
+    Phase("probe", 8, (), 1.0, 50, attempt="-r3", nodes=NODES, gpus=GPUS),
+    Phase("short", 300, ("probe",), 18.0, 50),
+    Phase(
+        "train",
+        EPOCHS * (471_952 // BATCH),
+        ("short", "probe"),
+        96.0,
+        1000,
+        nodes=NODES,
+        gpus=GPUS,
+    ),
 )
 
 
@@ -50,6 +64,7 @@ class SlotOrthrusData:
     phase: str = "prepare"
     name: str = "data"
     gpus: int = 1
+    nodes: int = 1
     context: int = 2048
     train_rows: int = 471_952
     holdout_rows: int = 2048
@@ -82,10 +97,11 @@ class SlotOrthrusRun:
     phase: str
     gpus: int
     steps: int
-    dependency: str | None
+    dependencies: tuple[str, ...]
     timeout_hours: float = 96.0
     mode: str = "qkv_sps"
     epochs: int = EPOCHS
+    nodes: int = 1
     horizons: int = 32
     anchors: int = 256
     batch: int = BATCH
@@ -147,10 +163,11 @@ class SlotOrthrusRun:
                     phase.name,
                     phase.gpus,
                     phase.steps,
-                    phase.dependency,
+                    phase.dependencies,
                     phase.timeout_hours,
                     interval=phase.interval,
                     attempt=phase.attempt,
+                    nodes=phase.nodes,
                 )
                 for config in CONFIGURATIONS
                 for phase in PHASES

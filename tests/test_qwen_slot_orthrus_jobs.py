@@ -232,7 +232,7 @@ def test_write_rows_round_trip(tmp_path):
 
 def tiny_run(**changes):
     return replace(
-        SlotOrthrusRun("distinct_causal", "short", 1, 2, "probe"),
+        SlotOrthrusRun("distinct_causal", "short", 1, 2, ("probe",)),
         horizons=3,
         anchors=4,
         context=16,
@@ -351,7 +351,7 @@ def test_microbatch_anchors_only_where_the_next_token_is_assistant():
 
 
 def test_identity_follows_the_training_inputs_only():
-    run = SlotOrthrusRun("shared_causal", "short", 8, 300, "probe")
+    run = SlotOrthrusRun("shared_causal", "short", 8, 300, ("probe",))
     assert worker.identity(run) == worker.identity(
         replace(run, phase="train", timeout_hours=1.0, interval=5)
     )
@@ -462,8 +462,9 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
         ("shared", "causal"),
         ("shared", "bidirectional"),
     }
-    full = SlotOrthrusRun("shared_bidirectional", "train", 8, 7374, "short")
-    assert (full.embeddings, full.mask, full.dependency) == ("shared", "bidirectional", "short")
+    full = SlotOrthrusRun("shared_bidirectional", "train", 8, 7374, ("short", "probe"))
+    assert (full.embeddings, full.mask) == ("shared", "bidirectional")
+    assert full.dependencies == ("short", "probe")
     assert SlotOrthrusData().train_rows * SlotOrthrusData().context == 966_557_696
     assert list(SlotOrthrusData().limits) == [200_000, 200_000, 175_000]
     assert Counter(name.split("/")[1].split("-")[0] for name in SlotOrthrusData().files) == {
@@ -475,13 +476,21 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
     assert {run.name for run in configs} == {"data", *CONFIGURATIONS}
     table = {(run.name, run.phase): run for run in configs if run.name == "distinct_causal"}
     # The full run validates and checkpoints every 1000 steps and is gated on a
-    # probe repeated into a fresh output on the current code.
+    # probe repeated into a fresh output on the current code. Probe and full run
+    # span 8 instances of 4 GPUs; the finished short run stays on one node.
     assert (table["distinct_causal", "train"].interval, table["distinct_causal", "short"].interval) == (
         1000,
         50,
     )
-    assert table["distinct_causal", "probe"].output.name == "probe-r2"
+    assert table["distinct_causal", "probe"].output.name == "probe-r3"
     assert table["distinct_causal", "probe"].interval == 50
+    assert [(table["distinct_causal", phase].nodes, table["distinct_causal", phase].gpus) for phase in ("probe", "short", "train")] == [
+        (8, 32),
+        (1, 8),
+        (8, 32),
+    ]
+    assert table["distinct_causal", "train"].output.name == "train"
+    assert table["distinct_causal", "short"].output.name == "short"
 
 
 def preview(*args, env=None):
@@ -492,15 +501,15 @@ def preview(*args, env=None):
 
 
 @pytest.mark.parametrize(
-    "name,phase,gpus",
+    "name,phase,instance,nodes",
     [
-        ("data", "prepare", 1),
-        ("distinct_causal", "probe", 8),
-        ("shared_causal", "short", 8),
-        ("shared_bidirectional", "train", 8),
+        ("data", "prepare", "a100.1gpu", 1),
+        ("distinct_causal", "probe", "a100.4gpu", 8),
+        ("shared_causal", "short", "a100.8gpu", 1),
+        ("shared_bidirectional", "train", "a100.4gpu", 8),
     ],
 )
-def test_native_preview_matches_the_named_launcher(name, phase, gpus):
+def test_native_preview_matches_the_named_launcher(name, phase, instance, nodes):
     native = preview(
         "scripts/adaptation/qwen_slot_orthrus.py",
         name,
@@ -518,7 +527,7 @@ def test_native_preview_matches_the_named_launcher(name, phase, gpus):
     )
     assert native == named
     payload = native["payload"]
-    assert payload["instance_type"] == f"a100.{gpus}gpu"
+    assert payload["instance_type"] == instance
     assert payload["env_variables"]["HF_HUB_DISABLE_XET"] == "1"
     outputs = {(run.name, run.phase): run.output for run in SlotOrthrusRun.experiment_configs()}
     assert native["output_dir"] == str(outputs[name, phase])
@@ -527,8 +536,18 @@ def test_native_preview_matches_the_named_launcher(name, phase, gpus):
     if phase == "prepare":
         assert worker_args == [name, phase, "--worker", "prepare"]
     else:
-        assert f"--nproc-per-node={gpus}" in command
         assert worker_args == [name, phase, "--worker", "train"]
+    if nodes > 1:
+        # One MPI process per GPU on every node; the wrapper provides the rendezvous.
+        assert (payload["n_workers"], payload["processes_per_worker"]) == (nodes, 4)
+        assert payload["env_variables"]["SPS_MPI_NODES"] == str(nodes)
+        assert payload["env_variables"]["SPS_MPI_GPUS_PER_NODE"] == "4"
+        assert "torch.distributed.run" not in payload["script"]
+    else:
+        assert (payload["n_workers"], payload["processes_per_worker"]) == (1, 1)
+        assert "SPS_MPI_NODES" not in payload["env_variables"]
+        if phase != "prepare":
+            assert "--nproc-per-node=8" in command
 
 
 def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeypatch):
@@ -536,9 +555,13 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
 
     monkeypatch.setattr(SlotOrthrusRun, "root", tmp_path)
     monkeypatch.setenv("SPS_EXPERIMENT_SUITE", SUITE)
-    for folder, marker in (("data", "manifest.json"), ("shared_causal/short", "trained.json")):
-        (tmp_path / folder).mkdir(parents=True)
-        (tmp_path / folder / marker).write_text("{}")
+    table = {(run.name, run.phase): run for run in SlotOrthrusRun.experiment_configs()}
+    for folder, marker in (
+        (tmp_path / "data", "manifest.json"),
+        (table["shared_causal", "short"].output, "trained.json"),
+    ):
+        folder.mkdir(parents=True)
+        (folder / marker).write_text("{}")
 
     class Submitted(Exception):
         pass
@@ -558,6 +581,11 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
         return caught.value
 
     assert "trained.json" in str(launch("distinct_causal"))
+    # The full run also needs the probe of the current code, not an older one.
+    assert "probe.json" in str(launch("shared_causal"))
+    assert table["shared_causal", "probe"].output.name == "probe-r3"
+    table["shared_causal", "probe"].output.mkdir(parents=True)
+    (table["shared_causal", "probe"].output / "probe.json").write_text("{}")
     # Marker files alone do not clear the run: the corpus digests must be in code.
     original = SlotOrthrusRun.experiment_configs
     unrecorded = classmethod(

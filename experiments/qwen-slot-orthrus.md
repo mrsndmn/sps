@@ -75,3 +75,6 @@ path.
 - 2026-12-10: Recorded the three 300-step short runs and the held-out comparison.
 - 2026-12-10: The full run validates and checkpoints every 1000 steps and is gated on a
   probe repeated into a fresh output on the current code.
+- 2026-12-10: Added multi-node training. A phase carries its node count; across nodes
+  MLSpace starts one process per GPU and the publication wrapper supplies the rendezvous.
+  The probe and the full run move to 8 instances of 4 GPUs.
