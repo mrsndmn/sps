@@ -1,0 +1,133 @@
+"""Orthrus-recipe anchored slot drafting on the post-trained Qwen3-1.7B."""
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+from experiments.environment import COMMON_ROOT, HF_HOME
+from experiments.launch import Launch
+
+CONFIGURATIONS = {
+    "distinct_causal": ("distinct", "causal"),
+    "shared_causal": ("shared", "causal"),
+    "shared_bidirectional": ("shared", "bidirectional"),
+}
+SOURCE = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+DATASET = "nvidia/Nemotron-Post-Training-Dataset-v2"
+REVISION = "5c89e01dd720ae0f4058445ed49c5fb68a03c76e"
+FILES = tuple(
+    f"data/{domain}-{index:05d}-of-{count:05d}.parquet"
+    for domain, count in (("chat", 12), ("math", 2), ("code", 2))
+    for index in range(count)
+)
+BATCH = 128
+EPOCHS = 2
+PHASES = (
+    ("probe", 8, 8, None, 1.0),
+    ("short", 8, 300, "probe", 18.0),
+    ("train", 8, EPOCHS * (471_952 // BATCH), "short", 96.0),
+)
+
+
+@dataclass(frozen=True)
+class SlotOrthrusData:
+    phase: str = "prepare"
+    name: str = "data"
+    gpus: int = 1
+    context: int = 2048
+    train_rows: int = 471_952
+    holdout_rows: int = 2048
+    limits: tuple[int, ...] = (200_000, 200_000, 175_000)
+    reserve: int = 400_000
+    workers: int = 32
+    train_fraction: float = 0.98
+    val_boundary: float = 0.99
+    hash_salt: str = "orthrus-qwen3-1.7b-selection"
+    split_salt: str = "orthrus-qwen3-1.7b-split"
+    dataset: str = DATASET
+    revision: str = REVISION
+    source: str = SOURCE
+    files: tuple[str, ...] = FILES
+    root: ClassVar = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v1"
+    script: ClassVar = "scripts/adaptation/qwen_slot_orthrus.py"
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / self.source
+
+    @property
+    def output(self):
+        return self.root / self.name
+
+
+@dataclass(frozen=True)
+class SlotOrthrusRun:
+    config: str
+    phase: str
+    gpus: int
+    steps: int
+    dependency: str | None
+    timeout_hours: float = 96.0
+    mode: str = "qkv_sps"
+    epochs: int = EPOCHS
+    horizons: int = 32
+    anchors: int = 256
+    batch: int = BATCH
+    context: int = 2048
+    lr: float = 2e-4
+    betas: tuple = (0.9, 0.95)
+    decay: float = 0.0
+    warmup: float = 0.05
+    clip: float = 1.0
+    seed: int = 1337
+    interval: int = 50
+    val_rows: int = 32
+    chunk: int = 512
+    backend: str = "flex_attention"
+    source: str = SOURCE
+    data_sha: tuple[str, ...] = ()
+    root: ClassVar = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v1"
+    script: ClassVar = "scripts/adaptation/qwen_slot_orthrus.py"
+
+    @property
+    def name(self):
+        return self.config
+
+    @property
+    def embeddings(self):
+        return CONFIGURATIONS[self.config][0]
+
+    @property
+    def mask(self):
+        return CONFIGURATIONS[self.config][1]
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / self.source
+
+    @property
+    def data(self):
+        return self.root / "data"
+
+    @property
+    def output(self):
+        return self.root / self.config / self.phase
+
+    @classmethod
+    def experiment_configs(cls):
+        return [
+            SlotOrthrusData(),
+            *(
+                cls(config, phase, gpus, steps, dependency, timeout)
+                for config in CONFIGURATIONS
+                for phase, gpus, steps, dependency, timeout in PHASES
+            ),
+        ]
+
+    @classmethod
+    def launches(cls, family):
+        for run in cls.experiment_configs():
+            yield Launch(run.name, run.phase, run.script, (run.name, run.phase))
+
+    @classmethod
+    def launch_environment(cls, family):
+        return {"SPS_EXPERIMENT_SUITE": "ar-sps-qwen3-1.7b-instruct"}

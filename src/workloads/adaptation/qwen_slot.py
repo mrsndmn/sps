@@ -76,10 +76,12 @@ def measure(model, rows, run, device):
 def export(model, run, folder, *, embeddings=None, sps_horizons=1):
     folder.mkdir(exist_ok=True)
     for source in run.snapshot.iterdir():
-        if source.name != "config.json":
-            target = folder / source.name
-            if target.is_symlink() and target.resolve() == source.resolve():
-                continue
+        if source.name == "config.json":
+            continue
+        target = folder / source.name
+        if target.is_symlink() and target.resolve() == source.resolve():
+            continue
+        if not target.exists():
             target.symlink_to(source.resolve())
     config = json.loads((run.snapshot / "config.json").read_text())
     config.update(
@@ -98,12 +100,15 @@ def export(model, run, folder, *, embeddings=None, sps_horizons=1):
         ]
         tensors[f"slot_weights.{index}.weight"] = torch.cat(weights).bfloat16()
     save_file(tensors, str(folder / "slot.safetensors"))
-    with safe_open(folder / "model.safetensors", framework="pt") as f:
-        mapping = dict.fromkeys(f.keys(), "model.safetensors")
+    index = folder / "model.safetensors.index.json"
+    if index.exists():
+        # A sharded snapshot publishes its own weight map; the symlink becomes a file.
+        mapping = dict(json.loads(index.read_text())["weight_map"])
+    else:
+        with safe_open(folder / "model.safetensors", framework="pt") as f:
+            mapping = dict.fromkeys(f.keys(), "model.safetensors")
     mapping.update(dict.fromkeys(tensors, "slot.safetensors"))
-    write_json(
-        folder / "model.safetensors.index.json", {"weight_map": mapping, "metadata": {}}
-    )
+    write_json(index, {"weight_map": mapping, "metadata": {}})
 
 
 @torch.no_grad()

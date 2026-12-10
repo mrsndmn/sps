@@ -1,0 +1,375 @@
+"""Orthrus-recipe training of anchored slot drafts on a frozen Qwen3."""
+
+import contextlib
+import json
+import os
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from transformers import AutoModelForCausalLM
+
+from experiments.qwen_slot_orthrus import SlotOrthrusRun
+from modeling.models.sps.pretrained import PretrainedSPS
+from training.checkpoint_files import link_alias
+from workloads.adaptation.nemotron_corpus import prepare
+from workloads.adaptation.qwen_slot import export
+from workloads.adaptation.qwen_slot_mtp import pristine_real_path, real_path_drift
+from workloads.adaptation.slot_anchors import (
+    PROJECTIONS,
+    AnchoredSlots,
+    attach_anchored_projections,
+    block_kl,
+    block_targets,
+    cosine_schedule,
+    dense_logits,
+    horizon_metrics,
+    sample_anchors,
+    teacher_states,
+)
+from workloads.evaluation.paper_benchmarks import digest, write_json
+
+DATA_FILES = ("train", "train.mask", "val", "val.mask")
+
+
+def corpus(run, split):
+    """Packed rows and assistant masks of one split."""
+    tokens = np.memmap(run.data / f"{split}.bin", mode="r", dtype=np.uint32)
+    assistant = np.memmap(run.data / f"{split}.mask.bin", mode="r", dtype=np.uint8)
+    if len(tokens) != len(assistant) or len(tokens) % run.context:
+        raise ValueError(f"Unexpected {split} corpus lengths")
+    return tokens.reshape(-1, run.context), assistant.reshape(-1, run.context)
+
+
+def verify_data(run):
+    if len(run.data_sha) != len(DATA_FILES) or not all(run.data_sha):
+        raise ValueError("Fill data_sha from the data manifest before training")
+    for name, expected in zip(DATA_FILES, run.data_sha, strict=True):
+        if digest(run.data / f"{name}.bin") != expected:
+            raise ValueError(f"Wrong {name} corpus")
+
+
+def load_model(run, device):
+    base = AutoModelForCausalLM.from_pretrained(
+        run.snapshot, attn_implementation="sdpa", dtype=torch.float32
+    )
+    sps = PretrainedSPS(base)
+    attach_anchored_projections(sps)
+    return AnchoredSlots(sps, run.horizons, run.embeddings, run.mask, backend=run.backend).to(
+        device
+    )
+
+
+def microbatch(tokens, assistant, index, run, device):
+    """One sequence, its sampled anchors and the valid (anchor, horizon) pairs.
+
+    Rows repeat cyclically, but the anchor seed follows the linear index, so a
+    second pass over the corpus draws fresh anchors for the same sequence.
+    """
+    position = index % len(tokens)
+    row = torch.tensor(tokens[position].astype("int64"), device=device)[None]
+    mask = torch.tensor(assistant[position].astype("int64"), device=device)[None]
+    generator = torch.Generator(device=device)
+    generator.manual_seed((run.seed + 1_000_003 * index) % 2**63)
+    anchors = sample_anchors(mask, run.anchors, generator)
+    teacher, valid = block_targets(row, mask, anchors, run.horizons)
+    return row, anchors, teacher, valid
+
+
+def logits(model, hidden):
+    return F.linear(hidden, model.backbone.lm_head.weight)
+
+
+@torch.no_grad()
+def sanity(model, input_ids, anchors):
+    """Real-path parity, the dense reference and FlexAttention agreement, in fp32."""
+    model.set_backend("sdpa")
+    for layer in model.backbone.model.layers:
+        for name in PROJECTIONS:
+            getattr(layer.self_attn, name).real_count = input_ids.shape[1]
+    reference = model.backbone(input_ids, use_cache=False).logits
+    real, slots = model(input_ids, anchors)
+    # Every comparison reorders fp32 reductions over row tensors of different
+    # shape, so the bounds are set by rounding at the scale of real logits.
+    torch.testing.assert_close(logits(model, real), reference, rtol=1e-4, atol=2e-3)
+    report = dict(real=float((logits(model, real) - reference).abs().max()))
+    if not model.shared and not model.bidirectional:
+        dense = dense_logits(model, input_ids, anchors)
+        torch.testing.assert_close(logits(model, slots), dense, rtol=1e-3, atol=5e-3)
+        report["dense"] = float((logits(model, slots) - dense).abs().max())
+    model.set_backend("flex_attention")
+    wide_real, wide_slots = model(input_ids, anchors)
+    torch.testing.assert_close(wide_real, real, rtol=1e-3, atol=1e-2)
+    torch.testing.assert_close(wide_slots, slots, rtol=1e-3, atol=1e-2)
+    report.update(
+        flex_real=float((wide_real - real).abs().max()),
+        flex_slots=float((wide_slots - slots).abs().max()),
+    )
+    return report
+
+
+@torch.no_grad()
+def validate(model, rows, assistant, run, device):
+    """Per-horizon KL and greedy agreement with the teacher on fixed rows."""
+    sums = torch.zeros(run.horizons, 3, dtype=torch.float64, device=device)
+    for index in range(len(rows)):
+        row, anchors, teacher, valid = microbatch(rows, assistant, index, run, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            real, slots = model(row, anchors)
+            sums += horizon_metrics(
+                slots,
+                teacher_states(real, teacher),
+                model.backbone.lm_head.weight,
+                valid,
+                run.chunk,
+            )
+    kl, agreement, pairs = sums.cpu().unbind(1)
+    total = int(pairs.sum())
+    return dict(
+        kl=float(kl.sum() / total),
+        agreement=float(agreement.sum() / total),
+        pairs=total,
+        per_horizon=[
+            dict(
+                horizon=horizon + 1,
+                pairs=int(count),
+                kl=float(k / count),
+                agreement=float(a / count),
+            )
+            for horizon, (k, a, count) in enumerate(
+                zip(kl.tolist(), agreement.tolist(), pairs.tolist(), strict=True)
+            )
+        ],
+    )
+
+
+def identity(run):
+    return dict(
+        config=run.config,
+        horizons=run.horizons,
+        anchors=run.anchors,
+        steps=run.steps,
+        batch=run.batch,
+        lr=run.lr,
+        warmup=run.warmup,
+        seed=run.seed,
+        context=run.context,
+        source=run.source,
+        data=list(run.data_sha),
+    )
+
+
+def save(path, model, optimizer, step, run):
+    """Slots-only checkpoint: the trainable weights, optimizer state and run identity."""
+    temporary = path.with_suffix(".tmp")
+    torch.save(
+        dict(
+            trainable={
+                name: parameter.detach().cpu()
+                for name, parameter in model.named_parameters()
+                if parameter.requires_grad
+            },
+            optimizer=optimizer.state_dict(),
+            step=step,
+            run=identity(run),
+        ),
+        temporary,
+    )
+    temporary.replace(path)
+
+
+def restore(path, model, optimizer, run):
+    """Reload a slots-only checkpoint of the same run and return the next step."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state["run"] != identity(run):
+        raise RuntimeError("Resume provenance mismatch")
+    names = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, value in state["trainable"].items():
+            names[name].copy_(value)
+    optimizer.load_state_dict(state["optimizer"])
+    return state["step"]
+
+
+def stats(times):
+    return dict(
+        max=max(times, default=0.0),
+        median=float(np.median(times)) if times else 0.0,
+    )
+
+
+def train(run, work):
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("nccl")
+    world = dist.get_world_size()
+    if world != run.gpus or run.batch % run.gpus:
+        raise ValueError("Unexpected batch topology")
+    accumulation = run.batch // world
+    torch.manual_seed(run.seed)
+    if rank == 0:
+        verify_data(run)
+    dist.barrier()
+    rows, assistant = corpus(run, "train")
+    if run.batch > len(rows) or run.steps * run.batch > run.epochs * len(rows):
+        raise ValueError("Training range exceeds the corpus epoch budget")
+    val_rows, val_assistant = (part[: run.val_rows] for part in corpus(run, "val"))
+    model = load_model(run, device).eval()
+    head = model.backbone.lm_head.weight
+    names = dict(model.named_parameters())
+    trainable = [p for p in names.values() if p.requires_grad]
+    if {n for n, p in names.items() if p.requires_grad} != {"embeddings"} | {
+        n for n in names if ".slot." in n
+    }:
+        raise RuntimeError("Unexpected trainable parameters")
+    probe = run.phase == "probe"
+    report = pristine = None
+    if rank == 0:
+        length = 2 * run.horizons
+        ids = torch.tensor(rows[0, :length].astype("int64"), device=device)[None]
+        anchors = torch.arange(length - run.horizons, device=device)[None]
+        report = sanity(model, ids, anchors)
+        if not probe:
+            pristine = pristine_real_path(model)
+    dist.barrier()
+    optimizer = torch.optim.AdamW(
+        trainable, lr=run.lr, betas=tuple(run.betas), weight_decay=run.decay
+    )
+    scheduler = cosine_schedule(optimizer, round(run.steps * run.warmup), run.steps)
+    start = 0
+    if not probe and (work / "latest.pt").exists():
+        start = restore(work / "latest.pt", model, optimizer, run)
+        for _ in range(start):
+            scheduler.step()
+    if pristine is not None and (drifted := real_path_drift(model, pristine)):
+        raise RuntimeError(f"Checkpoint real path differs from the base model: {drifted[:3]}")
+    ddp = DDP(model, device_ids=[rank], broadcast_buffers=False)
+    initial = time.monotonic()
+    times, pairs, sequences = [], 0, 0
+
+    for step in range(start, run.steps):
+        optimizer.zero_grad(set_to_none=True)
+        first = step * run.batch + rank
+        batch = [
+            microbatch(rows, assistant, first + j * world, run, device)
+            for j in range(accumulation)
+        ]
+        supervised = [int(valid.sum()) for *_, valid in batch]
+        pairs += sum(supervised)
+        sequences += len(batch)
+        denominator = torch.tensor(sum(supervised), dtype=torch.float64, device=device)
+        dist.all_reduce(denominator)
+        if denominator == 0:
+            raise RuntimeError("No supervised anchor pairs")
+        scale = world / denominator.item()
+        torch.cuda.synchronize()
+        began = time.monotonic()
+        summed = torch.zeros((), dtype=torch.float32, device=device)
+        for index, (row, anchors, teacher, valid) in enumerate(batch):
+            sync = (
+                contextlib.nullcontext() if index == accumulation - 1 else ddp.no_sync()
+            )
+            with sync, torch.autocast("cuda", dtype=torch.bfloat16):
+                real, slots = ddp(row, anchors)
+                loss, _ = block_kl(
+                    slots, teacher_states(real, teacher), head, valid, run.chunk
+                )
+                (loss * scale).backward()
+            summed += loss.detach()
+        norm = torch.nn.utils.clip_grad_norm_(trainable, run.clip)
+        if not torch.isfinite(norm):
+            raise RuntimeError("Nonfinite slot gradient")
+        optimizer.step()
+        scheduler.step()
+        torch.cuda.synchronize()
+        elapsed = time.monotonic() - began
+        # The first step pays for kernel compilation.
+        if step:
+            times.append(elapsed)
+        if rank == 0:
+            print(
+                json.dumps(
+                    dict(
+                        step=step + 1,
+                        kl=float(summed / denominator),
+                        seconds=elapsed,
+                        gradient_norm=norm.item(),
+                    )
+                ),
+                flush=True,
+            )
+        milestone = (step + 1) % run.interval == 0 or step + 1 == run.steps
+        if milestone and not probe:
+            dist.barrier()
+            if rank == 0:
+                if drifted := real_path_drift(model, pristine):
+                    raise RuntimeError(f"Real path drifted during training: {drifted[:3]}")
+                score = validate(model, val_rows, val_assistant, run, device)
+                save(work / "latest.pt", model, optimizer, step + 1, run)
+                with (work / "metrics.jsonl").open("a") as stream:
+                    stream.write(json.dumps(dict(step=step + 1, **score)) + "\n")
+                print(json.dumps(dict(step=step + 1, validation=score)), flush=True)
+            dist.barrier()
+        if time.monotonic() - initial > run.timeout_hours * 3600:
+            raise TimeoutError(f"Training exceeded the {run.timeout_hours}-hour cap")
+
+    dist.barrier()
+    if probe:
+        measured = torch.tensor(
+            [*stats(times).values(), pairs / max(1, sequences)], device=device
+        )
+        dist.all_reduce(measured, op=dist.ReduceOp.MAX)
+        if rank == 0:
+            write_json(
+                work / "probe.json",
+                dict(
+                    run=identity(run),
+                    gpus=world,
+                    sanity=report,
+                    seconds=dict(zip(("max", "median"), measured[:2].tolist(), strict=True)),
+                    pairs_per_sequence=float(measured[2]),
+                    peak_memory_bytes=torch.cuda.max_memory_allocated(device),
+                ),
+            )
+    elif rank == 0:
+        if drifted := real_path_drift(model, pristine):
+            raise RuntimeError(f"Real path drifted during training: {drifted[:3]}")
+        if not (work / "final.pt").exists():
+            # A resume at the last step skips the milestone that writes final.pt.
+            save(work / "final.pt", model, optimizer, run.steps, run)
+        link_alias(work / "final.pt", work / "latest.pt")
+        final = validate(model, val_rows, val_assistant, run, device)
+        write_json(work / "heldout.json", final)
+        export(
+            model,
+            run,
+            work / "model",
+            embeddings=model.embeddings.expand(run.horizons, -1).contiguous(),
+            sps_horizons=run.horizons,
+        )
+        config = work / "model" / "config.json"
+        write_json(
+            config,
+            dict(
+                json.loads(config.read_text()),
+                slot_mask=run.mask,
+                slot_embeddings=run.embeddings,
+            ),
+        )
+        write_json(
+            work / "trained.json",
+            dict(
+                run=identity(run),
+                heldout=final,
+                seconds=stats(times),
+                trainable=sum(p.numel() for p in trainable),
+                export=str(work / "model"),
+                export_sha=digest(work / "model" / "slot.safetensors"),
+            ),
+        )
+    dist.barrier()
+    dist.destroy_process_group()
