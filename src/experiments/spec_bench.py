@@ -1,0 +1,165 @@
+"""Instruct Qwen3-1.7B speculative decoding benchmark: greedy trajectories and decode metrics.
+
+Four generation tasks shared with the Orthrus paper; each arm runs each task as
+one single-request job that records every trajectory together with decode time
+and the speculative counters. Scoring that needs a sandbox is left to a later
+step; the stored trajectories are its input.
+"""
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+from experiments.environment import COMMON_ROOT, HF_HOME
+from experiments.launch import Launch
+
+BACKBONE = "Qwen/Qwen3-1.7B"
+REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+EAGLE = "AngelSlim/Qwen3-1.7B_eagle3"
+EAGLE_REVISION = "94441b48acc5804677ae12259617c83323b543a9"
+PROPOSER = "vllm.v1.spec_decode.sps_proposer.SPSProposer"
+ROOT = COMMON_ROOT / "qwen3-instruct-spec-bench-v1"
+SLOT_ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
+SCRIPT = "scripts/evaluation/spec_bench.py"
+
+
+@dataclass(frozen=True)
+class Task:
+    name: str
+    dataset: str
+    revision: str
+    file: str
+    max_tokens: int
+    instruction: str
+    # Whether the score needs code execution, which runs outside these jobs.
+    executed: bool = False
+
+
+TASKS = (
+    Task(
+        "gsm8k",
+        "openai/gsm8k",
+        "740312add88f781978c0658806c59bc2815b9866",
+        "main/test-00000-of-00001.parquet",
+        1024,
+        "Solve the problem step by step, then give the final numeric answer on a"
+        " new last line in the form '#### <answer>'.",
+    ),
+    Task(
+        "math500",
+        "HuggingFaceH4/MATH-500",
+        "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+        "test.jsonl",
+        2048,
+        "Solve the problem step by step, then give the final answer on a new"
+        " last line in the form '\\boxed{<answer>}'.",
+    ),
+    Task(
+        "humaneval",
+        "openai/openai_humaneval",
+        "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+        "openai_humaneval/test-00000-of-00001.parquet",
+        1024,
+        "Complete the Python function described above. Reply with a single Python"
+        " code block containing the complete function definition and nothing else.",
+        executed=True,
+    ),
+    Task(
+        "mbpp",
+        "google-research-datasets/mbpp",
+        "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+        "full/test-00000-of-00001.parquet",
+        1024,
+        "Write a Python function that solves the task. Reply with a single Python"
+        " code block containing the function definition and nothing else.",
+        executed=True,
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Arm:
+    name: str
+    # None serves the plain model; the others name the drafting mechanism.
+    method: str | None
+    drafts: int
+    export: str | None = None
+
+
+ARMS = (
+    Arm("ar", None, 0),
+    Arm("eagle3-3", "eagle3", 3),
+    Arm("eagle3-8", "eagle3", 8),
+    *(
+        Arm(f"slot-{config}-8", "slots", 8, config)
+        for config in ("distinct_causal", "shared_causal", "shared_bidirectional")
+    ),
+)
+
+
+@dataclass(frozen=True)
+class SpecBenchData:
+    phase: str = "prepare"
+    name: str = "data"
+    gpus: int = 1
+    tasks: tuple[Task, ...] = TASKS
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def output(self):
+        return self.root / self.name
+
+
+@dataclass(frozen=True)
+class SpecBenchEval:
+    arm: str
+    task: str
+    phase: str = "eval"
+    gpus: int = 1
+    context: int = 4096
+    tasks: tuple[Task, ...] = TASKS
+    arms: tuple[Arm, ...] = ARMS
+    runtime: ClassVar = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def name(self):
+        return f"{self.arm}-{self.task}"
+
+    @property
+    def definition(self):
+        return next(arm for arm in self.arms if arm.name == self.arm)
+
+    @property
+    def settings(self):
+        return next(task for task in self.tasks if task.name == self.task)
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / REVISION
+
+    @property
+    def data(self):
+        return self.root / "data"
+
+    @property
+    def output(self):
+        return self.root / self.arm / self.task
+
+    @classmethod
+    def experiment_configs(cls):
+        return [
+            SpecBenchData(),
+            *(cls(arm.name, task.name) for arm in ARMS for task in TASKS),
+        ]
+
+    @classmethod
+    def launches(cls, family):
+        yield Launch("data", "prepare", cls.script, ("data", "prepare"))
+        for run in cls.experiment_configs()[1:]:
+            yield Launch(run.name, "eval", cls.script, (run.arm, run.task))
+
+    @classmethod
+    def launch_environment(cls, family):
+        return {"SPS_EXPERIMENT_SUITE": "ar-sps-qwen3-1.7b-instruct"}

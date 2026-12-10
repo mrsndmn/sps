@@ -1,0 +1,246 @@
+"""Trajectory benchmark contracts: tables, prompts, engines, summaries and launch gates."""
+
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import runpy
+import shlex
+import subprocess
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import experiments.environment as environment
+from experiments import spec_bench as family
+from orchestration.named.registry import family_runs
+from workloads.evaluation import spec_bench as bench
+
+REPO = Path(__file__).resolve().parents[1]
+SUITE = "ar-sps-qwen3-1.7b-instruct"
+SCRIPT = "scripts/evaluation/spec_bench.py"
+
+
+def test_converters_normalize_each_dataset():
+    gsm = bench.gsm8k_rows([{"question": "Q", "answer": "steps\n#### 1,250"}])
+    assert gsm == [dict(id="0", question="Q", gold="1250", reference="steps\n#### 1,250")]
+    math = bench.math_rows([{"unique_id": "u", "problem": "P", "answer": "\\frac{1}{2}", "solution": "S"}])
+    assert (math[0]["id"], math[0]["gold"]) == ("u", "\\frac{1}{2}")
+    code = bench.humaneval_rows(
+        [dict(task_id="HumanEval/0", prompt="def f():\n", canonical_solution="    return 1", test="assert f() == 1", entry_point="f")]
+    )
+    assert (code[0]["id"], code[0]["entry_point"]) == ("HumanEval/0", "f")
+    mbpp = bench.mbpp_rows([dict(task_id=1, text="T", code="pass", test_list=["assert True"], test_setup_code=[])])
+    assert mbpp == [dict(id="1", question="T", canonical="pass", tests=["assert True"], setup=[])]
+
+
+def fixtures(folder):
+    """One small file per dataset, in the layout of the pinned revisions."""
+    folder.mkdir()
+    pq.write_table(pa.table({"question": ["a"], "answer": ["x\n#### 3"]}), folder / "gsm8k.parquet")
+    (folder / "math.jsonl").write_text(json.dumps(dict(unique_id="m", problem="p", answer="1", solution="s")) + "\n")
+    pq.write_table(
+        pa.table({"task_id": ["h"], "prompt": ["def g():"], "canonical_solution": ["    pass"], "test": [""], "entry_point": ["g"]}),
+        folder / "humaneval.parquet",
+    )
+    pq.write_table(
+        pa.table({"task_id": [7], "text": ["t"], "code": ["pass"], "test_list": [["assert True"]], "test_setup_code": [[]]}),
+        folder / "mbpp.parquet",
+    )
+    return {"openai/gsm8k": folder / "gsm8k.parquet", "HuggingFaceH4/MATH-500": folder / "math.jsonl", "openai/openai_humaneval": folder / "humaneval.parquet", "google-research-datasets/mbpp": folder / "mbpp.parquet"}
+
+
+def test_prepare_pins_tables_and_load_rows_detects_changes(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    files = fixtures(tmp_path / "raw")
+    seen = []
+
+    def download(repo, name, repo_type, revision):
+        assert repo_type == "dataset"
+        seen.append((repo, name, revision))
+        return str(files[repo])
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    manifest = bench.prepare(family.SpecBenchData(), tmp_path / "data")
+    assert seen == [(task.dataset, task.file, task.revision) for task in family.TASKS]
+    assert manifest["gsm8k"]["rows"] == 1 and manifest["mbpp"]["executed"] is True
+    assert manifest["math500"]["executed"] is False
+    monkeypatch.setattr(family.SpecBenchEval, "root", tmp_path)
+    run = family.SpecBenchEval("ar", "gsm8k")
+    rows, entry = bench.load_rows(run, "gsm8k")
+    assert rows[0]["gold"] == "3" and entry["sha256"] == manifest["gsm8k"]["sha256"]
+    table = tmp_path / "data" / "gsm8k.jsonl"
+    table.write_text(table.read_text() + table.read_text())
+    with pytest.raises(ValueError):
+        bench.load_rows(run, "gsm8k")
+
+
+def test_prompt_is_a_nonthinking_chat_question():
+    class Tokenizer:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking, return_dict):
+            assert tokenize and add_generation_prompt and not enable_thinking and not return_dict
+            self.messages = messages
+            return [1, 2, 3]
+
+    task, tokenizer = family.TASKS[1], Tokenizer()
+    ids = bench.prompt_ids(tokenizer, task, {"question": "What is 2+2?"})
+    assert ids == [1, 2, 3]
+    assert tokenizer.messages == [{"role": "user", "content": "What is 2+2?\n\n" + task.instruction}]
+
+
+def test_engine_arguments_follow_the_drafting_method(tmp_path, monkeypatch):
+    monkeypatch.setattr(family, "SLOT_ROOT", tmp_path)
+    plain = bench.engine_arguments(family.SpecBenchEval("ar", "gsm8k"))
+    assert "speculative_config" not in plain
+    assert (plain["max_num_seqs"], plain["enforce_eager"], plain["attention_config"]) == (1, True, {"backend": "TRITON_ATTN"})
+    head = tmp_path / "hub/models--AngelSlim--Qwen3-1.7B_eagle3/snapshots" / family.EAGLE_REVISION
+    monkeypatch.setattr(family, "HF_HOME", tmp_path)
+    eagle = bench.engine_arguments(family.SpecBenchEval("eagle3-8", "gsm8k"))["speculative_config"]
+    # The runtime is offline: the head must be a local directory, not a hub id.
+    assert eagle == dict(method="eagle3", model=str(head), num_speculative_tokens=8)
+    export = tmp_path / "shared_causal" / "train" / "model"
+    export.mkdir(parents=True)
+    (export / "config.json").write_text(json.dumps(dict(sps_horizons=32)))
+    slots = bench.engine_arguments(family.SpecBenchEval("slot-shared_causal-8", "mbpp"))
+    assert slots["model"] == str(export)
+    assert slots["speculative_config"] == dict(method="custom_class", model=family.PROPOSER, num_speculative_tokens=8)
+    long = family.Arm("slot-greedy", "slots", 32, "shared_causal")
+    with pytest.raises(ValueError):
+        bench.engine_arguments(replace(family.SpecBenchEval("slot-greedy", "mbpp"), arms=(long,)))
+    with pytest.raises(ValueError):
+        bench.engine_arguments(replace(family.SpecBenchEval("odd", "mbpp"), arms=(family.Arm("odd", "oracle", 1),)))
+
+
+def test_summarize_counts_rounds_and_conditional_acceptance():
+    def spec(histogram):
+        steps = sum(histogram)
+        return dict(
+            num_spec_steps=steps,
+            num_accepted_draft_tokens=sum(index * count for index, count in enumerate(histogram)),
+            num_draft_tokens=4 * steps,
+            acceptance_histogram=histogram,
+        )
+
+    timed = [dict(token_ids=[1] * 10, seconds=1.0, spec=None), dict(token_ids=[1] * 6, seconds=1.0, spec=None)]
+    plain = bench.summarize(timed)
+    assert (plain["timed_rows"], plain["tokens"], plain["tokens_per_second"]) == (2, 16, 8.0)
+    assert "rounds" not in plain
+    # Eight rounds with four drafts each: two accept all four, two accept three,
+    # two accept two and two accept none; each round emits its drafts and a bonus.
+    histogram = [2, 0, 2, 2, 2]
+    timed = [dict(token_ids=[1] * 26, seconds=1.0, spec=spec(histogram))]
+    summary = bench.summarize(timed)
+    assert (summary["rounds"], summary["accepted_drafts"], summary["accepted_per_round"]) == (8, 18, 2.25)
+    assert (summary["tokens_per_round"], summary["draft_acceptance_rate"]) == (3.25, 18 / 32)
+    # Position 0 is offered in eight rounds, position 1 in six, position 2 in six, position 3 in four.
+    assert summary["conditional_acceptance"] == [0.75, 1.0, 0.667, 0.5]
+    assert bench.counter_deltas({"a": 1, "p": [1, 2]}, {"a": 4, "p": [3, 2], "new": 9}) == {"a": 3, "p": [2, 0]}
+
+
+def test_answers_and_code_are_extracted_but_never_run():
+    assert bench.boxed("so $\\boxed{\\frac{1}{2}}$ done") == "\\frac{1}{2}"
+    assert bench.boxed("no box") is None and bench.boxed("\\boxed{\\sqrt{2}") is None
+    assert bench.normalize_math("\\left(\\dfrac{ 1 }{2}\\right) cm") == "(\\frac{1}{2})cm"
+    assert bench.code_block("Here:\n```python\ndef f():\n    return 1\n```\n") == "def f():\n    return 1\n"
+    assert bench.code_block("no block") == "no block"
+
+
+def test_score_needs_no_sandbox():
+    gsm = family.TASKS[0]
+    rows = [dict(id="a", gold="42"), dict(id="b", gold="7")]
+    trajectories = [dict(id="a", text="x\n#### 42", finish_reason="stop"), dict(id="b", text="x\n#### nope", finish_reason="length")]
+    assert bench.score(gsm, rows, trajectories) == dict(correct=1, accuracy=0.5, invalid_rate=0.5, capped_rate=0.5)
+    math = family.TASKS[1]
+    rows = [dict(id="a", gold="\\frac{1}{2}"), dict(id="b", gold="9")]
+    trajectories = [dict(id="a", text="\\boxed{\\dfrac{1}{2}}", finish_reason="stop"), dict(id="b", text="\\boxed{\\left(2\\right)}", finish_reason="stop")]
+    assert bench.score(math, rows, trajectories)["accuracy"] == 0.5
+    code = family.TASKS[2]
+    scored = bench.score(code, [dict(id="a")], [dict(id="a", text="```python\npass\n```", finish_reason="stop")])
+    assert scored == dict(capped_rate=0.0)
+
+
+def test_family_lists_data_and_every_arm_per_task():
+    runs = family_runs("qwen3-instruct-spec-bench")
+    assert sorted(runs) == sorted(
+        [("data", "prepare"), *((f"{arm.name}-{task.name}", "eval") for arm in family.ARMS for task in family.TASKS)]
+    )
+    assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
+    assert all((REPO / run.script).is_file() for run in runs.values())
+    assert family.SpecBenchEval("eagle3-8", "math500").name == "eagle3-8-math500"
+
+
+def preview(*args, env=None):
+    out = subprocess.check_output([sys.executable, *args], text=True, env=env, cwd=REPO, stderr=subprocess.DEVNULL)
+    return json.loads(out[out.index("{") :])
+
+
+@pytest.mark.parametrize(
+    "arm,task,phase",
+    [("data", "prepare", "prepare"), ("ar", "gsm8k", "eval"), ("eagle3-8", "humaneval", "eval")],
+)
+def test_native_preview_matches_the_named_launcher(arm, task, phase):
+    native = preview(SCRIPT, arm, task, "--dry", env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE))
+    name = "data" if phase == "prepare" else f"{arm}-{task}"
+    named = preview("scripts/run_train_jobs.py", "--experiment", f"qwen3-instruct-spec-bench/{name}", "--phase", phase, "--dry")
+    assert native == named
+    payload = native["payload"]
+    assert payload["instance_type"] == "a100.1gpu"
+    assert payload["env_variables"]["HF_HUB_DISABLE_XET"] == "1"
+    command = shlex.split(shlex.split(payload["script"])[-1])
+    assert command[command.index(SCRIPT) + 1 :] == [arm, task, "--worker"]
+    runtime = family.SpecBenchEval.runtime / "python"
+    if phase == "eval":
+        assert command[0] == str(runtime)
+    else:
+        assert command[0] == str(environment.PYTHON)
+
+
+def test_arms_wait_for_their_inputs_and_weights(tmp_path, monkeypatch):
+    import contextlib
+
+    from orchestration import mlspace_launch as jobs
+
+    home, slots = tmp_path / "hf", tmp_path / "slots"
+    monkeypatch.setattr(family, "HF_HOME", home)
+    monkeypatch.setattr(family, "SLOT_ROOT", slots)
+    monkeypatch.setattr(environment, "HF_HOME", home)
+    monkeypatch.setattr(family.SpecBenchEval, "root", tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "source-commit.txt").write_text(bench.RUNTIME_COMMIT + "\n")
+    monkeypatch.setattr(family.SpecBenchEval, "runtime", runtime)
+
+    class Submitted(Exception):
+        pass
+
+    monkeypatch.setattr(jobs, "submission_lock", contextlib.nullcontext)
+    monkeypatch.setattr(jobs.SubmissionBatch, "submit", lambda *args, **kwargs: (_ for _ in ()).throw(Submitted))
+
+    def launch(arm, task):
+        monkeypatch.setattr(sys, "argv", ["spec_bench.py", arm, task])
+        with pytest.raises((RuntimeError, Submitted)) as caught:
+            runpy.run_path(str(REPO / SCRIPT), run_name="__main__")
+        return caught.value
+
+    def touch(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    (tmp_path / "data").mkdir()
+    backbone = home / "hub/models--Qwen--Qwen3-1.7B/snapshots" / family.REVISION / "config.json"
+    eagle = home / "hub/models--AngelSlim--Qwen3-1.7B_eagle3/snapshots" / family.EAGLE_REVISION / "config.json"
+    assert "manifest.json" in str(launch("ar", "gsm8k"))
+    touch(tmp_path / "data" / "manifest.json")
+    assert "config.json" in str(launch("ar", "gsm8k"))
+    touch(backbone)
+    assert "config.json" in str(launch("eagle3-8", "gsm8k"))
+    touch(eagle)
+    assert isinstance(launch("eagle3-8", "gsm8k"), Submitted)
+    assert "trained.json" in str(launch("slot-shared_bidirectional-8", "mbpp"))
+    touch(slots / "shared_bidirectional" / "train" / "trained.json")
+    assert "config.json" in str(launch("slot-shared_bidirectional-8", "mbpp"))
+    touch(slots / "shared_bidirectional" / "train" / "model" / "config.json")
+    assert isinstance(launch("slot-shared_bidirectional-8", "mbpp"), Submitted)
