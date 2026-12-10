@@ -16,7 +16,19 @@ BACKBONE = "Qwen/Qwen3-1.7B"
 REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 EAGLE = "AngelSlim/Qwen3-1.7B_eagle3"
 EAGLE_REVISION = "94441b48acc5804677ae12259617c83323b543a9"
+ORTHRUS = "chiennv/Orthrus-Qwen3-1.7B"
+ORTHRUS_REVISION = "7dc9735acb89bb17dd2f3c5689928707c1fb0868"
+TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+    "generation_config.json",
+)
 PROPOSER = "vllm.v1.spec_decode.sps_proposer.SPSProposer"
+# The served name of the Orthrus checkpoint and of its two-pass proposer.
+ORTHRUS_ARCHITECTURE = "OrthrusQwen3ForCausalLM"
+ORTHRUS_PROPOSER = "workloads.serving.orthrus.OrthrusProposer"
 ROOT = COMMON_ROOT / "qwen3-instruct-spec-bench-v1"
 SLOT_ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
 SCRIPT = "scripts/evaluation/spec_bench.py"
@@ -89,6 +101,10 @@ ARMS = (
     Arm("ar", None, 0),
     Arm("eagle3-3", "eagle3", 3),
     Arm("eagle3-8", "eagle3", 8),
+    # Orthrus's own greedy loop: a block of 32 rows drafts up to 31 successors
+    # of the pending token, then the backbone verifies them.
+    Arm("orthrus-31", "orthrus", 31),
+    Arm("orthrus-8", "orthrus", 8),
     *(
         Arm(f"slot-{config}-8", "slots", 8, config)
         for config in ("distinct_causal", "shared_causal", "shared_bidirectional")
@@ -104,6 +120,30 @@ class SpecBenchData:
     tasks: tuple[Task, ...] = TASKS
     root: ClassVar = ROOT
     script: ClassVar = SCRIPT
+
+    @property
+    def output(self):
+        return self.root / self.name
+
+
+@dataclass(frozen=True)
+class SpecBenchWeights:
+    """The Orthrus checkpoint, audited against the backbone and served under our names."""
+
+    phase: str = "prepare"
+    name: str = "orthrus-weights"
+    gpus: int = 1
+    repository: str = ORTHRUS
+    revision: str = ORTHRUS_REVISION
+    # The single weight file; its config is read beside it.
+    file: str = "model.safetensors"
+    tokenizer: tuple[str, ...] = TOKENIZER_FILES
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / REVISION
 
     @property
     def output(self):
@@ -144,6 +184,10 @@ class SpecBenchEval:
         return self.root / "data"
 
     @property
+    def weights(self):
+        return self.root / "orthrus-weights"
+
+    @property
     def output(self):
         return self.root / self.arm / self.task
 
@@ -151,14 +195,17 @@ class SpecBenchEval:
     def experiment_configs(cls):
         return [
             SpecBenchData(),
+            SpecBenchWeights(),
             *(cls(arm.name, task.name) for arm in ARMS for task in TASKS),
         ]
 
     @classmethod
     def launches(cls, family):
         yield Launch("data", "prepare", cls.script, ("data", "prepare"))
-        for run in cls.experiment_configs()[1:]:
-            yield Launch(run.name, "eval", cls.script, (run.arm, run.task))
+        yield Launch("orthrus-weights", "prepare", cls.script, ("orthrus-weights", "prepare"))
+        for run in cls.experiment_configs():
+            if isinstance(run, cls):
+                yield Launch(run.name, "eval", cls.script, (run.arm, run.task))
 
     @classmethod
     def launch_environment(cls, family):

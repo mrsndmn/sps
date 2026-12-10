@@ -140,6 +140,109 @@ def eagle_head():
     return family.HF_HOME / "hub" / name / "snapshots" / family.EAGLE_REVISION
 
 
+# What the block checkpoint's frozen tensors are read through.
+ARCHITECTURE_FIELDS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "rms_norm_eps",
+    "vocab_size",
+    "tie_word_embeddings",
+    "max_position_embeddings",
+)
+
+
+def loadable_name(name):
+    """An Orthrus diffusion weight under a name the Qwen3 loader leaves alone.
+
+    Anything named `q_proj`, `k_proj` or `v_proj` is stacked into the backbone's
+    packed projection, so the block's own projections are renamed.
+    """
+    for old, new in (
+        ("q_proj_diff", "draft_q"),
+        ("k_proj_diff", "draft_k"),
+        ("v_proj_diff", "draft_v"),
+        ("o_proj_diff", "draft_o"),
+        ("q_norm_diff", "draft_q_norm"),
+        ("k_norm_diff", "draft_k_norm"),
+    ):
+        if old in name:
+            return name.replace(old, new)
+    return name
+
+
+def audit_backbone(checkpoint, snapshot, tied):
+    """Every frozen tensor of the block checkpoint is the backbone's own."""
+    import torch
+    from safetensors import safe_open
+
+    index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+    # A tied head needs no tensor of its own.
+    required = set(index) - {"lm_head.weight"} if tied else set(index)
+    shards, frozen = {}, set()
+    with safe_open(checkpoint, "pt") as handle:
+        names = list(handle.keys())
+        for name in names:
+            if loadable_name(name) != name:
+                continue
+            if name not in required:
+                raise ValueError(f"{name} is not a backbone tensor")
+            if index[name] not in shards:
+                shards[index[name]] = safe_open(snapshot / index[name], "pt")
+            tensor, reference = handle.get_tensor(name), shards[index[name]].get_tensor(name)
+            if tensor.dtype != reference.dtype or not torch.equal(tensor, reference):
+                raise ValueError(f"{name} is not the backbone's tensor")
+            frozen.add(name)
+    if frozen != required:
+        raise ValueError("The block checkpoint lacks backbone tensors")
+    return dict(frozen=len(frozen), diffusion=len(names) - len(frozen))
+
+
+def orthrus_export(run, work):
+    """Serve the trained Orthrus block on the backbone it was frozen with."""
+    from huggingface_hub import hf_hub_download
+
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    files = {
+        name: Path(hf_hub_download(run.repository, name, revision=run.revision))
+        for name in (run.file, "config.json")
+    }
+    config = json.loads(files["config.json"].read_text())
+    backbone = json.loads((run.snapshot / "config.json").read_text())
+    if any(config.get(key) != backbone.get(key) for key in ARCHITECTURE_FIELDS):
+        raise ValueError("The block was not trained on this architecture")
+    if config["rope_parameters"] != dict(rope_theta=backbone["rope_theta"], rope_type="default") or backbone["rope_scaling"]:
+        raise ValueError("The block was not trained with this rotary embedding")
+    tensors = audit_backbone(files[run.file], run.snapshot, config["tie_word_embeddings"])
+    if tensors["diffusion"] != 6 * config["num_hidden_layers"]:
+        raise ValueError("Unexpected diffusion tensors")
+    model = work / "model"
+    model.mkdir()
+    # Only the class name changes: the hub code is never imported.
+    served = dict(config, architectures=[family.ORTHRUS_ARCHITECTURE])
+    del served["auto_map"]
+    write_json(model / "config.json", served)
+    # The weights stay in the hub mirror; the tokenizer is the backbone's own,
+    # as the block checkpoint ships none.
+    (model / run.file).symlink_to(files[run.file])
+    for name in run.tokenizer:
+        (model / name).symlink_to(run.snapshot / name)
+    record = dict(
+        repository=run.repository,
+        revision=run.revision,
+        sha256=digest(files[run.file]),
+        tensors=tensors,
+        block_size=config["block_size"],
+        mask_token_id=config["mask_token_id"],
+    )
+    write_json(work / "weights.json", record)
+    return record
+
+
 def engine_arguments(run):
     """Single-request settings shared by every arm, plus its drafting method."""
     arm = run.definition
@@ -179,6 +282,17 @@ def engine_arguments(run):
                 method="custom_class", model=family.PROPOSER, num_speculative_tokens=arm.drafts
             ),
         )
+    elif arm.method == "orthrus":
+        export = run.weights / "model"
+        block = json.loads((export / "config.json").read_text())["block_size"]
+        if arm.drafts >= block:
+            raise ValueError("Requested draft length exceeds the trained block")
+        arguments.update(
+            model=str(export),
+            speculative_config=dict(
+                method="custom_class", model=family.ORTHRUS_PROPOSER, num_speculative_tokens=arm.drafts
+            ),
+        )
     else:
         raise ValueError(f"Unsupported drafting method {arm.method!r}")
     return arguments
@@ -187,7 +301,13 @@ def engine_arguments(run):
 def build_engine(run):
     from vllm import LLM, ModelRegistry
 
-    ModelRegistry.register_model(ARCHITECTURE, f"workloads.serving.qwen_slot:{ARCHITECTURE}")
+    serving = {"slots": ("qwen_slot", ARCHITECTURE), "orthrus": ("orthrus", family.ORTHRUS_ARCHITECTURE)}
+    if run.definition.method in serving:
+        # The runtime wrapper strips PYTHONPATH to the fork's site-packages, and
+        # the registry inspects the class in a subprocess of its own.
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(REPO_SRC), os.environ.get("PYTHONPATH", "")])
+        module, architecture = serving[run.definition.method]
+        ModelRegistry.register_model(architecture, f"workloads.serving.{module}:{architecture}")
     arguments = engine_arguments(run)
     if run.definition.method is not None:
         # Per-request acceptance counts come from the scheduler itself. The global
@@ -338,12 +458,43 @@ def _capped(trajectories):
     return sum(item["finish_reason"] == "length" for item in trajectories) / len(trajectories) if trajectories else None
 
 
+def identity(run, table):
+    """What a stored trajectory must have been generated with."""
+    return dict(
+        arm=asdict(run.definition),
+        task=asdict(run.settings),
+        table=table,
+        model=family.BACKBONE,
+        revision=family.REVISION,
+        runtime=RUNTIME_COMMIT,
+        context=run.context,
+        worker=digest(Path(__file__)),
+    )
+
+
+def stored_trajectories(path):
+    """Trajectories of earlier sessions; a line torn by a crash is cut off."""
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text().split("\n") if line.strip()]
+    items = []
+    for index, line in enumerate(lines):
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            # Every line is fsynced once written, so only the last one can be torn.
+            if index != len(lines) - 1:
+                raise ValueError(f"Corrupt trajectory {index} in {path}")
+            os.truncate(path, len("".join(item + "\n" for item in lines[:-1]).encode()))
+    return items
+
+
 def evaluate(run, work):
     sys.path.insert(0, str(REPO_SRC))
     if (run.runtime / "source-commit.txt").read_text().strip() != RUNTIME_COMMIT:
         raise RuntimeError("Unexpected vLLM runtime")
     work = Path(work)
-    task, arm = run.settings, run.definition
+    task = run.settings
     rows, entry = load_rows(run, task.name)
     from transformers import AutoTokenizer
 
@@ -351,49 +502,42 @@ def evaluate(run, work):
     prompts = [prompt_ids(tokenizer, task, row) for row in rows]
     if any(len(ids) + task.max_tokens > run.context for ids in prompts):
         raise ValueError("A prompt does not leave room for its generation")
-    identity = dict(
-        arm=asdict(arm),
-        task=asdict(task),
-        table=entry["sha256"],
-        model=family.BACKBONE,
-        revision=family.REVISION,
-        runtime=RUNTIME_COMMIT,
-        context=run.context,
-    )
     path = work / "trajectories.jsonl"
-    trajectories = []
+    trajectories = stored_trajectories(path)
     if path.exists():
-        if json.loads((work / "manifest.json").read_text()) != identity:
+        if json.loads((work / "manifest.json").read_text()) != identity(run, entry["sha256"]):
             raise ValueError("Incompatible trajectory resume")
-        trajectories = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     else:
-        write_json(work / "manifest.json", identity)
+        write_json(work / "manifest.json", identity(run, entry["sha256"]))
     done = {item["id"] for item in trajectories}
     if all(row["id"] in done for row in rows) and (work / "summary.json").is_file():
         return json.loads((work / "summary.json").read_text())
     # Every process writes its own numbered session; the first trajectory of a
     # session pays for kernel compilation and stays out of the speed summary.
     session = 1 + max((item["session"] for item in trajectories), default=-1)
+    pending = [pair for pair in zip(rows, prompts, strict=True) if pair[0]["id"] not in done]
+    deltas = {}
+    if pending:
+        llm = build_engine(run)
+        generate(llm, rows[0], prompts[0][:8], 8)
+        before = counters(llm)
+        with path.open("a") as stream:
+            for index, (row, ids) in enumerate(pending, start=1):
+                record = dict(generate(llm, row, ids, task.max_tokens), session=session, timed=index > 1)
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        deltas = counter_deltas(before, counters(llm))
+        del llm
+        trajectories = stored_trajectories(path)
 
-    llm = build_engine(run)
-    generate(llm, rows[0], prompts[0][:8], 8)
-    before = counters(llm)
-    with path.open("a") as stream:
-        for index, (row, ids) in enumerate((pair for pair in zip(rows, prompts, strict=True) if pair[0]["id"] not in done), start=1):
-            record = dict(generate(llm, row, ids, task.max_tokens), session=session, timed=index > 1)
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-    deltas = counter_deltas(before, counters(llm))
-    del llm
-
-    trajectories = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    current = [item for item in trajectories if item["session"] == session]
+    # Speed is summed over every timed trajectory stored so far: a retry that
+    # finds its table complete still reports what was measured.
     summary = dict(
-        identity,
+        identity(run, entry["sha256"]),
         rows=len(trajectories),
-        generated_this_session=len(current),
-        **summarize([item for item in current if item["timed"]]),
+        generated_this_session=len(pending),
+        **summarize([item for item in trajectories if item["timed"]]),
         spec_counters=deltas,
     )
     summary.update(score(task, rows, trajectories))

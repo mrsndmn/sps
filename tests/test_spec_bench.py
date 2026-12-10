@@ -12,6 +12,7 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import torch
 
 import experiments.environment as environment
 from experiments import spec_bench as family
@@ -114,6 +115,91 @@ def test_engine_arguments_follow_the_drafting_method(tmp_path, monkeypatch):
         bench.engine_arguments(replace(family.SpecBenchEval("odd", "mbpp"), arms=(family.Arm("odd", "oracle", 1),)))
 
 
+def orthrus_checkpoint(tmp_path, monkeypatch, *, frozen=True, complete=True):
+    """A backbone snapshot and a one-layer Orthrus checkpoint, with tiny tensors."""
+    import huggingface_hub
+    from safetensors.torch import save_file
+
+    home = tmp_path / "hub"
+    monkeypatch.setattr(family, "HF_HOME", home)
+    monkeypatch.setattr(family.SpecBenchEval, "root", tmp_path)
+    monkeypatch.setattr(family.SpecBenchWeights, "root", tmp_path)
+    fields = {key: 1 for key in bench.ARCHITECTURE_FIELDS}
+    backbone = home / "hub/models--Qwen--Qwen3-1.7B/snapshots" / family.REVISION
+    backbone.mkdir(parents=True)
+    (backbone / "config.json").write_text(json.dumps(dict(fields, rope_theta=1000000, rope_scaling=None)))
+    # The snapshot stores its tied head beside the embeddings; the block checkpoint does not.
+    base = {"embed_tokens": torch.ones(2, 2), "lm_head.weight": torch.ones(2, 2), "layers.0.q_proj": torch.ones(2, 2), "layers.0.q_norm": torch.ones(2)}
+    save_file(base, backbone / "model.safetensors")
+    (backbone / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={name: "model.safetensors" for name in base})))
+    for name in family.TOKENIZER_FILES:
+        (backbone / name).write_text("{}")
+    block = {name: value.clone() for name, value in base.items() if name != "lm_head.weight"}
+    for part in ("q_proj_diff", "k_proj_diff", "v_proj_diff", "o_proj_diff", "q_norm_diff", "k_norm_diff"):
+        block[f"layers.0.self_attn.{part}.weight"] = torch.full((2, 2), 2.0)
+    if not frozen:
+        block["layers.0.q_proj"] = torch.zeros(2, 2)
+    if not complete:
+        del block["embed_tokens"]
+    config = dict(
+        fields,
+        rope_parameters=dict(rope_theta=1000000, rope_type="default"),
+        architectures=["OrthrusLM"],
+        auto_map={"AutoModelForCausalLM": "modeling_orthrus.OrthrusLM"},
+        block_size=32,
+        mask_token_id=151669,
+    )
+    checkpoint = home / "hub/models--chiennv--Orthrus-Qwen3-1.7B/snapshots" / family.ORTHRUS_REVISION
+    checkpoint.mkdir(parents=True)
+    save_file(block, checkpoint / "model.safetensors")
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    seen = []
+
+    def download(repo, name, revision):
+        seen.append((repo, name, revision))
+        return checkpoint / name
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    return family.SpecBenchWeights(), seen
+
+
+def test_orthrus_weights_are_renamed_audited_and_served(tmp_path, monkeypatch):
+    run, seen = orthrus_checkpoint(tmp_path, monkeypatch)
+    parts = ("q_proj_diff", "k_proj", "o_proj_diff", "q_norm_diff", "v_proj_diff", "k_norm_diff", "q_proj")
+    assert [bench.loadable_name(f"layers.0.self_attn.{part}.weight") for part in parts] == [
+        f"layers.0.self_attn.{part}.weight"
+        for part in ("draft_q", "k_proj", "draft_o", "draft_q_norm", "draft_v", "draft_k_norm", "q_proj")
+    ]
+    record = bench.orthrus_export(run, tmp_path / "work")
+    assert seen == [(family.ORTHRUS, name, family.ORTHRUS_REVISION) for name in (run.file, "config.json")]
+    assert (record["tensors"], record["block_size"], record["mask_token_id"]) == (dict(frozen=3, diffusion=6), 32, 151669)
+    assert record["sha256"] == bench.digest(tmp_path / "work/model/model.safetensors")
+    source = json.loads((tmp_path / "hub/hub/models--chiennv--Orthrus-Qwen3-1.7B/snapshots" / family.ORTHRUS_REVISION / "config.json").read_text())
+    served = json.loads((tmp_path / "work/model/config.json").read_text())
+    # Only the class name changes: the hub code is never imported.
+    assert served == {key: value for key, value in source.items() if key != "auto_map"} | dict(architectures=[family.ORTHRUS_ARCHITECTURE])
+    model = tmp_path / "work/model"
+    assert sorted(path.name for path in model.iterdir()) == sorted(("config.json", "model.safetensors", *family.TOKENIZER_FILES))
+    # One linked weight file and the backbone's own tokenizer.
+    assert all(path.is_symlink() for path in model.iterdir() if path.name != "config.json")
+    assert json.loads((tmp_path / "work/weights.json").read_text()) == record
+    # The publication wrapper renames the worker's directory into place.
+    (tmp_path / "work").rename(run.output)
+    orthrus = bench.engine_arguments(family.SpecBenchEval("orthrus-8", "gsm8k"))
+    assert orthrus["model"] == str(run.output / "model")
+    assert orthrus["speculative_config"] == dict(method="custom_class", model=family.ORTHRUS_PROPOSER, num_speculative_tokens=8)
+    with pytest.raises(ValueError):
+        bench.engine_arguments(replace(family.SpecBenchEval("orthrus-8", "gsm8k"), arms=(family.Arm("orthrus-8", "orthrus", 32),)))
+
+
+@pytest.mark.parametrize("damage", ["frozen", "complete"])
+def test_orthrus_export_refuses_a_foreign_backbone(tmp_path, monkeypatch, damage):
+    run, _ = orthrus_checkpoint(tmp_path, monkeypatch, **{damage: False})
+    with pytest.raises(ValueError):
+        bench.orthrus_export(run, tmp_path / "work")
+    assert not (tmp_path / "work/weights.json").exists()
+
+
 def test_summarize_counts_rounds_and_conditional_acceptance():
     def spec(histogram):
         steps = sum(histogram)
@@ -165,7 +251,11 @@ def test_score_needs_no_sandbox():
 def test_family_lists_data_and_every_arm_per_task():
     runs = family_runs("qwen3-instruct-spec-bench")
     assert sorted(runs) == sorted(
-        [("data", "prepare"), *((f"{arm.name}-{task.name}", "eval") for arm in family.ARMS for task in family.TASKS)]
+        [
+            ("data", "prepare"),
+            ("orthrus-weights", "prepare"),
+            *((f"{arm.name}-{task.name}", "eval") for arm in family.ARMS for task in family.TASKS),
+        ]
     )
     assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
     assert all((REPO / run.script).is_file() for run in runs.values())
@@ -179,11 +269,16 @@ def preview(*args, env=None):
 
 @pytest.mark.parametrize(
     "arm,task,phase",
-    [("data", "prepare", "prepare"), ("ar", "gsm8k", "eval"), ("eagle3-8", "humaneval", "eval")],
+    [
+        ("data", "prepare", "prepare"),
+        ("orthrus-weights", "prepare", "prepare"),
+        ("ar", "gsm8k", "eval"),
+        ("orthrus-31", "math500", "eval"),
+    ],
 )
 def test_native_preview_matches_the_named_launcher(arm, task, phase):
     native = preview(SCRIPT, arm, task, "--dry", env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE))
-    name = "data" if phase == "prepare" else f"{arm}-{task}"
+    name = arm if phase == "prepare" else f"{arm}-{task}"
     named = preview("scripts/run_train_jobs.py", "--experiment", f"qwen3-instruct-spec-bench/{name}", "--phase", phase, "--dry")
     assert native == named
     payload = native["payload"]
@@ -244,3 +339,72 @@ def test_arms_wait_for_their_inputs_and_weights(tmp_path, monkeypatch):
     assert "config.json" in str(launch("slot-shared_bidirectional-8", "mbpp"))
     touch(slots / "shared_bidirectional" / "train" / "model" / "config.json")
     assert isinstance(launch("slot-shared_bidirectional-8", "mbpp"), Submitted)
+    assert "weights.json" in str(launch("orthrus-8", "gsm8k"))
+    touch(tmp_path / "orthrus-weights" / "weights.json")
+    assert "config.json" in str(launch("orthrus-8", "gsm8k"))
+    touch(tmp_path / "orthrus-weights" / "model" / "config.json")
+    assert isinstance(launch("orthrus-8", "gsm8k"), Submitted)
+
+
+def test_stored_trajectories_cut_a_torn_last_line(tmp_path):
+    path = tmp_path / "trajectories.jsonl"
+    assert bench.stored_trajectories(path) == []
+    path.write_text('{"id": "a"}\n{"id": "b"}\n{"id":')
+    assert [item["id"] for item in bench.stored_trajectories(path)] == ["a", "b"]
+    assert path.read_text() == '{"id": "a"}\n{"id": "b"}\n'
+    path.write_text('{"id": "a"}\n{"id":\n{"id": "b"}\n')
+    with pytest.raises(ValueError):
+        bench.stored_trajectories(path)
+
+
+def finished_table(tmp_path, monkeypatch):
+    """A two-row table whose trajectories are stored while its summary is missing."""
+    import transformers
+
+    monkeypatch.setattr(family.SpecBenchEval, "root", tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "source-commit.txt").write_text(bench.RUNTIME_COMMIT + "\n")
+    monkeypatch.setattr(family.SpecBenchEval, "runtime", runtime)
+
+    class Tokenizer:
+        def apply_chat_template(self, *args, **kwargs):
+            return [1, 2, 3]
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: Tokenizer())
+    monkeypatch.setattr(bench, "build_engine", lambda run: pytest.fail("A finished table needs no engine"))
+    table = tmp_path / "data" / "gsm8k.jsonl"
+    table.parent.mkdir()
+    rows = [dict(id="a", question="q", gold="1"), dict(id="b", question="q", gold="2")]
+    table.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (tmp_path / "data" / "manifest.json").write_text(json.dumps(dict(gsm8k=dict(rows=2, sha256=bench.digest(table)))))
+    run = replace(family.SpecBenchEval("eagle3-8", "gsm8k"), tasks=(family.TASKS[0],))
+    work = tmp_path / "eagle3-8" / "gsm8k"
+    work.mkdir(parents=True)
+    _, entry = bench.load_rows(run, "gsm8k")
+    bench.write_json(work / "manifest.json", bench.identity(run, entry["sha256"]))
+    spec = dict(num_spec_steps=2, num_accepted_draft_tokens=3, num_draft_tokens=8, acceptance_histogram=[0, 0, 2])
+    stored = [
+        dict(id="a", session=0, timed=False, token_ids=[1] * 5, seconds=9.0, text="#### 1", finish_reason="stop"),
+        dict(id="b", session=0, timed=True, token_ids=[1] * 6, seconds=1.0, spec=spec, text="#### nope", finish_reason="stop"),
+    ]
+    # A crash tore the last line while the summary was still unwritten.
+    (work / "trajectories.jsonl").write_text("".join(json.dumps(item) + "\n" for item in stored) + '{"id": "b", "ses')
+    return run, work
+
+
+def test_a_retry_of_a_finished_table_reports_what_was_stored(tmp_path, monkeypatch):
+    run, work = finished_table(tmp_path, monkeypatch)
+    summary = bench.evaluate(run, work)
+    assert (summary["rows"], summary["generated_this_session"], summary["timed_rows"]) == (2, 0, 1)
+    assert (summary["tokens_per_second"], summary["rounds"], summary["accepted_drafts"]) == (6.0, 2, 3)
+    assert (summary["draft_acceptance_rate"], summary["conditional_acceptance"]) == (0.375, [1.0, 1.0])
+    assert (summary["accuracy"], summary["invalid_rate"]) == (0.5, 0.5)
+    assert summary["worker"] == bench.digest(Path(bench.__file__))
+    assert bench.evaluate(run, work) == summary
+    # Trajectories of another worker revision are never resumed.
+    genuine = bench.digest
+    monkeypatch.setattr(bench, "digest", lambda path: "revised" if Path(path).name == "spec_bench.py" else genuine(path))
+    (work / "summary.json").unlink()
+    with pytest.raises(ValueError):
+        bench.evaluate(run, work)
