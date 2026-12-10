@@ -118,21 +118,21 @@ def conversations(paths):
 
 
 def select(items, limit, salt):
-    """The `limit` conversations with the lowest hash keys, lowest first, and rejections."""
+    """The `limit` conversations with the lowest hash keys, lowest first, and rejections.
+
+    Repeated prompts stay: the source carries several answers to one prompt and
+    the recipe samples rows. The prompt group only decides the split later, so
+    answers to one prompt never straddle train and held-out rows.
+    """
     rejected = Counter()
-    chosen, seen = [], set()
+    chosen = []
     for order, (uuid, messages) in enumerate(items):
         cleaned = clean(messages)
         if cleaned is None:
             rejected["unsupported"] += 1
             continue
-        group = group_id(cleaned)
-        if group in seen:
-            rejected["duplicate_prompt"] += 1
-            continue
-        seen.add(group)
         rank = int(hashlib.sha256((salt + uuid).encode()).hexdigest()[:16], 16)
-        item = Selected(rank, order, uuid, cleaned, group)
+        item = Selected(rank, order, uuid, cleaned, group_id(cleaned))
         if len(chosen) < limit:
             heapq.heappush(chosen, (-rank, order, item))
         elif (-rank, order) > chosen[0][:2]:

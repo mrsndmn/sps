@@ -18,6 +18,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from data.instruct_data import group_id, split_for
 from experiments.qwen_slot_orthrus import (
     CONFIGURATIONS,
     PHASES,
@@ -167,14 +168,24 @@ def test_select_keeps_the_lowest_hashes_and_counts_rejections():
         return uuid, [turn("user", prompt), turn("assistant", "A")]
 
     unique = [item(f"id{index}", f"Q{index}") for index in range(40)]
-    items = unique + [item("dup", "Q1"), ("bad", [turn("user", "Q"), turn("user", "Q")])]
+    repeated = item("again", "Q1")
+    items = unique + [repeated, ("bad", [turn("user", "Q"), turn("user", "Q")])]
     chosen, rejected = corpus.select(iter(items), 5, "salt")
+    valid = unique + [repeated]
     expected = sorted(
-        unique,
+        valid,
         key=lambda entry: hashlib.sha256(("salt" + entry[0]).encode()).hexdigest(),
     )
     assert [entry.uuid for entry in chosen] == [entry[0] for entry in expected[:5]]
-    assert rejected == {"duplicate_prompt": 1, "unsupported": 1, "beyond_limit": 35}
+    # A repeated prompt is another answer to sample, and answers to one prompt
+    # share a split, so a held-out prompt never appears in training.
+    assert "again" in [entry.uuid for entry in corpus.select(iter(items), 41, "salt")[0]]
+    first = next(entry for entry in unique if entry[0] == "id1")
+    assert group_id(repeated[1]) == group_id(first[1])
+    assert split_for(group_id(repeated[1]), "split", 0.98, 0.99) == split_for(
+        group_id(first[1]), "split", 0.98, 0.99
+    )
+    assert rejected == {"unsupported": 1, "beyond_limit": 36}
     assert len(chosen) + sum(rejected.values()) == len(items)
 
 

@@ -22,6 +22,7 @@ FILES = tuple(
 BATCH = 128
 EPOCHS = 2
 DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
+ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v2"
 PHASES = (
     ("probe", 8, 8, None, 1.0),
     ("short", 8, 300, "probe", 18.0),
@@ -48,7 +49,7 @@ class SlotOrthrusData:
     revision: str = REVISION
     source: str = SOURCE
     files: tuple[str, ...] = FILES
-    root: ClassVar = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v1"
+    root: ClassVar = ROOT
     script: ClassVar = "scripts/adaptation/qwen_slot_orthrus.py"
 
     @property
@@ -86,7 +87,7 @@ class SlotOrthrusRun:
     backend: str = "flex_attention"
     source: str = SOURCE
     data_sha: tuple[str, ...] = ()
-    root: ClassVar = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v1"
+    root: ClassVar = ROOT
     script: ClassVar = "scripts/adaptation/qwen_slot_orthrus.py"
 
     @property

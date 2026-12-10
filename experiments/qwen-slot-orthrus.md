@@ -14,7 +14,11 @@ Training function: `workloads.adaptation.qwen_slot_orthrus.train`.
 
 # Results
 
-Pending. The corpus preparation and the short runs have not been launched.
+The first corpus preparation kept one conversation per first user prompt. That removed most
+of math and code, where the source carries several rows per prompt, and packed 317,852 train
+rows of 0.65B tokens, 80% of them chat, against the 471,952-row target. The selection now
+samples rows as the recipe does, and the corpus is rebuilt under a new root. No training run
+has started.
 
 # Conclusions
 
@@ -28,3 +32,5 @@ Pending.
 - 2026-12-10: Launch order is enforced by the launcher. Prepare runs first, its manifest
   digests are then recorded in code, and every later phase refuses to submit without them.
   The full run additionally needs `selection.json` naming the reviewed configuration.
+- 2026-12-10: Dropped the per-prompt deduplication from the corpus selection; a prompt
+  group now only fixes the split. Moved the family to a fresh artifact root.
