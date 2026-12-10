@@ -509,8 +509,8 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
     assert {run.name for run in configs} == {"data", *CONFIGURATIONS}
     table = {(run.name, run.phase): run for run in configs if run.name == "distinct_causal"}
     # The full run validates and checkpoints every 1000 steps and is gated on a
-    # probe repeated into a fresh output on the current code. Probe and full run
-    # span 8 instances of 4 GPUs; the finished short run stays on one node.
+    # probe repeated into a fresh output on the current code. The probe ran on
+    # 8 instances of 4 GPUs, the full run takes 4, the short run one node.
     assert (table["distinct_causal", "train"].interval, table["distinct_causal", "short"].interval) == (
         1000,
         50,
@@ -520,7 +520,7 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
     assert [(table["distinct_causal", phase].nodes, table["distinct_causal", phase].gpus) for phase in ("probe", "short", "train")] == [
         (8, 32),
         (1, 8),
-        (8, 32),
+        (4, 16),
     ]
     assert table["distinct_causal", "train"].output.name == "train"
     assert table["distinct_causal", "short"].output.name == "short"
@@ -539,7 +539,7 @@ def preview(*args, env=None):
         ("data", "prepare", "a100.1gpu", 1),
         ("distinct_causal", "probe", "a100.4gpu", 8),
         ("shared_causal", "short", "a100.8gpu", 1),
-        ("shared_bidirectional", "train", "a100.4gpu", 8),
+        ("shared_bidirectional", "train", "a100.4gpu", 4),
     ],
 )
 def test_native_preview_matches_the_named_launcher(name, phase, instance, nodes):

@@ -83,3 +83,6 @@ path.
 - 2026-12-10: Added multi-node training. A phase carries its node count; across nodes
   MLSpace starts one process per GPU and the publication wrapper supplies the rendezvous.
   The probe and the full run move to 8 instances of 4 GPUs.
+- 2026-12-10: The global rank shards the batch and gates rank-zero work; the local rank
+  only selects the device. The full run moves to 4 instances of 4 GPUs after a 32-GPU
+  submission waited in the queue without starting.

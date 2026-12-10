@@ -21,9 +21,9 @@ FILES = tuple(
 )
 BATCH = 128
 EPOCHS = 2
-NODES = 8
 GPUS_PER_NODE = 4
-GPUS = NODES * GPUS_PER_NODE
+PROBE_NODES = 8
+TRAIN_NODES = 4
 DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
 ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
 
@@ -42,10 +42,19 @@ class Phase:
     gpus: int = 8
 
 
-# The probe is repeated on the current code across 8 instances of 4 GPUs before
-# the full run is allowed.
+# The probe is repeated on the current code across nodes before the full run is
+# allowed. The full run takes fewer instances so that it starts sooner.
 PHASES = (
-    Phase("probe", 8, (), 1.0, 50, attempt="-r3", nodes=NODES, gpus=GPUS),
+    Phase(
+        "probe",
+        8,
+        (),
+        1.0,
+        50,
+        attempt="-r3",
+        nodes=PROBE_NODES,
+        gpus=PROBE_NODES * GPUS_PER_NODE,
+    ),
     Phase("short", 300, ("probe",), 18.0, 50),
     Phase(
         "train",
@@ -53,8 +62,8 @@ PHASES = (
         ("short", "probe"),
         96.0,
         1000,
-        nodes=NODES,
-        gpus=GPUS,
+        nodes=TRAIN_NODES,
+        gpus=TRAIN_NODES * GPUS_PER_NODE,
     ),
 )
 
