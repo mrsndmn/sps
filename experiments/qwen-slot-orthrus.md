@@ -37,6 +37,11 @@ one to one. On 32 held-out test rows (254,176 anchor-horizon pairs):
 Tokens per verify round is the expected number the base model would commit, one plus the
 sum of the products of the per-horizon agreements; it stops growing beyond four drafts.
 
+A probe on 8 instances of 4 GPUs runs one step in 5.26 s against 20.7 s on a single
+8-GPU node, 3.92 times faster, with the same sanity deviations and 43.4 GiB peak per GPU.
+Each step is logged once, so the global batch is sharded over all 32 ranks. The full run
+projects to about 11 hours there against about 44 on one node.
+
 Validation KL fell from 4.27–4.33 at step 50 to 3.92–3.93 at step 300 while agreement rose
 from 0.14 to 0.175; the curves flatten after step 200 under the short cosine schedule. For
 `distinct_causal` the agreement by horizon is 0.937 at 1, 0.647 at 2, 0.458 at 3, 0.336 at
