@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import experiments.environment as environment
+from experiments import qwen_slot_orthrus
 from experiments import spec_bench as family
 from orchestration.named.registry import family_runs
 from workloads.evaluation import spec_bench as bench
@@ -260,6 +261,10 @@ def test_family_lists_data_and_every_arm_per_task():
     assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert family.SpecBenchEval("eagle3-8", "math500").name == "eagle3-8-math500"
+    # Every trained configuration is served from its own export at both draft lengths.
+    slots = [arm for arm in family.ARMS if arm.method == "slots"]
+    assert {arm.export for arm in slots} == set(qwen_slot_orthrus.CONFIGURATIONS)
+    assert sorted(arm.drafts for arm in slots if arm.export == "distinct_bidirectional") == [8, 31]
 
 
 def preview(*args, env=None):

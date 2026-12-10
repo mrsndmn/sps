@@ -9,6 +9,7 @@ step; the stored trajectories are its input.
 from dataclasses import dataclass
 from typing import ClassVar
 
+from experiments import qwen_slot_orthrus
 from experiments.environment import COMMON_ROOT, HF_HOME
 from experiments.launch import Launch
 
@@ -30,7 +31,8 @@ PROPOSER = "vllm.v1.spec_decode.sps_proposer.SPSProposer"
 ORTHRUS_ARCHITECTURE = "OrthrusQwen3ForCausalLM"
 ORTHRUS_PROPOSER = "workloads.serving.orthrus.OrthrusProposer"
 ROOT = COMMON_ROOT / "qwen3-instruct-spec-bench-v1"
-SLOT_ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
+# The slot arms serve the training family's own exports, one per configuration.
+SLOT_ROOT = qwen_slot_orthrus.ROOT
 SCRIPT = "scripts/evaluation/spec_bench.py"
 
 
@@ -109,7 +111,7 @@ ARMS = (
     # match `eagle3-8` and `orthrus-8`, thirty-one take the whole trained group.
     *(
         Arm(f"slot-{config}-{drafts}", "slots", drafts, config)
-        for config in ("distinct_causal", "shared_causal", "shared_bidirectional")
+        for config in qwen_slot_orthrus.CONFIGURATIONS
         for drafts in (8, 31)
     ),
 )
