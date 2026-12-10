@@ -201,8 +201,30 @@ def test_block_kl_without_valid_pairs_stays_in_the_graph():
     empty = torch.zeros(2, 3, dtype=torch.bool)
     loss, count = block_kl(student, torch.randn(2, 3, 7), torch.randn(4, 7), empty, chunk=4)
     assert count == 0 and loss.item() == 0.0 and loss.requires_grad
+    assert loss.dtype == torch.float32
     loss.backward()
     assert student.grad is not None and student.grad.abs().sum() == 0
+
+
+@pytest.mark.parametrize("embeddings", ["distinct", "shared"])
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_empty_pair_backward_reaches_every_trainable_parameter(embeddings, mask):
+    # DDP completes its all-reduce only if every trainable tensor gets a gradient.
+    _, model = tiny(horizons=3, embeddings=embeddings, mask=mask)
+    ids = torch.randint(1, 31, (1, 10))
+    anchors = torch.arange(6)[None]
+    real, slots = model(ids, anchors)
+    loss, count = block_kl(
+        slots,
+        torch.zeros_like(slots),
+        model.backbone.lm_head.weight,
+        torch.zeros(1, 6, 3, dtype=torch.bool),
+        chunk=8,
+    )
+    loss.backward()
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    assert count == 0 and trainable
+    assert all(p.grad is not None and p.grad.abs().sum() == 0 for p in trainable)
 
 
 def test_horizon_metrics_count_pairs_and_agreement():
