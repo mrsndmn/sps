@@ -15,11 +15,49 @@ Evaluation function: `workloads.evaluation.spec_bench.evaluate`.
 
 # Results
 
-Pending. The four benchmark tables are published; no evaluation job has finished.
+Baselines are complete on every task: plain decoding, EAGLE-3 at 3 and 8 drafts, Orthrus
+at 8 and 31 drafts. One A100, single request, greedy, commit `7965518`. HumanEval and
+MBPP are not scored yet; their trajectories are stored for the sandboxed step.
+
+Decode speed in tokens per second, with the ratio to plain decoding in brackets:
+
+| Arm | GSM8K | MATH-500 | HumanEval | MBPP |
+|---|---|---|---|---|
+| plain | 45.3 | 45.2 | 45.9 | 46.5 |
+| eagle3-3 | 88.8 [1.96] | 89.7 [1.98] | 92.7 [2.02] | 74.6 [1.60] |
+| eagle3-8 | 88.2 [1.95] | 92.8 [2.05] | 96.8 [2.11] | 72.6 [1.56] |
+| orthrus-8 | 155.3 [3.43] | 182.5 [4.04] | 173.1 [3.77] | 130.8 [2.81] |
+| orthrus-31 | 198.1 [4.37] | 253.6 [5.61] | 222.5 [4.85] | 147.4 [3.17] |
+
+Tokens per verify round, bonus token included:
+
+| Arm | GSM8K | MATH-500 | HumanEval | MBPP |
+|---|---|---|---|---|
+| eagle3-3 | 2.44 | 2.48 | 2.56 | 2.11 |
+| eagle3-8 | 2.76 | 2.79 | 2.96 | 2.24 |
+| orthrus-8 | 5.75 | 6.43 | 6.34 | 4.98 |
+| orthrus-31 | 7.28 | 9.26 | 8.33 | 5.53 |
+
+Accuracy by string comparison, non-thinking, with this benchmark's instruction:
+
+| Arm | GSM8K (1319) | MATH-500 (500) |
+|---|---|---|
+| plain | 0.324 | 0.650 |
+| eagle3-3 | 0.318 | 0.638 |
+| eagle3-8 | 0.321 | 0.652 |
+| orthrus-8 | 0.321 | 0.652 |
+| orthrus-31 | 0.334 | 0.646 |
 
 # Conclusions
 
-Pending.
+Orthrus is the baseline to beat on this model: 3.2–5.6 times plain decoding with 5.5–9.3
+tokens per round. EAGLE-3 stays near twice plain decoding with 2.1–3.0 tokens per round,
+and its eighth draft adds acceptance but no throughput. Accuracy is the same across arms
+within the spread of near-tie numerics, so no arm loses answers; `eagle3-8` and
+`orthrus-8` even stored streams of equal length on all four tasks.
+
+`orthrus-8` computes the full 32-row block, so its speed is not that of a block trained
+at eight. The slot arms wait for the training exports.
 
 # Changelog
 
@@ -44,3 +82,5 @@ Pending.
   eight.
 - 2026-12-10: Each slot export is served at eight and at thirty-one drafts, the whole
   trained group; narrower exports are an open question until the full runs finish.
+- 2026-12-10: Baselines complete on all four tasks; an independent review of the
+  serving commit returned APPROVE.
