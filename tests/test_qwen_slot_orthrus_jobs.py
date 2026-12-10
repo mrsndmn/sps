@@ -454,7 +454,7 @@ def test_reserve_holds_only_train_conversations(monkeypatch):
 def test_family_lists_prepare_and_three_phases_per_configuration():
     runs = family_runs("qwen-slot-orthrus")
     assert sorted(runs) == [("data", "prepare")] + sorted(
-        (config, phase[0]) for config in CONFIGURATIONS for phase in PHASES
+        (config, phase.name) for config in CONFIGURATIONS for phase in PHASES
     )
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert set(CONFIGURATIONS.values()) == {
@@ -471,10 +471,17 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
         "math": 2,
         "code": 2,
     }
-    assert {run.name for run in SlotOrthrusRun.experiment_configs()} == {
-        "data",
-        *CONFIGURATIONS,
-    }
+    configs = SlotOrthrusRun.experiment_configs()
+    assert {run.name for run in configs} == {"data", *CONFIGURATIONS}
+    table = {(run.name, run.phase): run for run in configs if run.name == "distinct_causal"}
+    # The full run validates and checkpoints every 1000 steps and is gated on a
+    # probe repeated into a fresh output on the current code.
+    assert (table["distinct_causal", "train"].interval, table["distinct_causal", "short"].interval) == (
+        1000,
+        50,
+    )
+    assert table["distinct_causal", "probe"].output.name == "probe-r2"
+    assert table["distinct_causal", "probe"].interval == 50
 
 
 def preview(*args, env=None):
@@ -513,7 +520,8 @@ def test_native_preview_matches_the_named_launcher(name, phase, gpus):
     payload = native["payload"]
     assert payload["instance_type"] == f"a100.{gpus}gpu"
     assert payload["env_variables"]["HF_HUB_DISABLE_XET"] == "1"
-    assert native["output_dir"].endswith(f"/{name}" if phase == "prepare" else f"/{name}/{phase}")
+    outputs = {(run.name, run.phase): run.output for run in SlotOrthrusRun.experiment_configs()}
+    assert native["output_dir"] == str(outputs[name, phase])
     command = shlex.split(shlex.split(payload["script"])[-1])
     worker_args = command[command.index("scripts/adaptation/qwen_slot_orthrus.py") + 1 :]
     if phase == "prepare":

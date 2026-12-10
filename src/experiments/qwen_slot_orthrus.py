@@ -23,10 +23,25 @@ BATCH = 128
 EPOCHS = 2
 DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
 ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
+
+
+@dataclass(frozen=True)
+class Phase:
+    name: str
+    gpus: int
+    steps: int
+    dependency: str | None
+    timeout_hours: float
+    interval: int
+    # A suffix opens a fresh output when a phase has to be repeated on new code.
+    attempt: str = ""
+
+
+# The probe is repeated on the current code before the full run is allowed.
 PHASES = (
-    ("probe", 8, 8, None, 1.0),
-    ("short", 8, 300, "probe", 18.0),
-    ("train", 8, EPOCHS * (471_952 // BATCH), "short", 96.0),
+    Phase("probe", 8, 8, None, 1.0, 50, attempt="-r2"),
+    Phase("short", 8, 300, "probe", 18.0, 50),
+    Phase("train", 8, EPOCHS * (471_952 // BATCH), "short", 96.0, 1000),
 )
 
 
@@ -86,6 +101,7 @@ class SlotOrthrusRun:
     chunk: int = 512
     backend: str = "flex_attention"
     source: str = SOURCE
+    attempt: str = ""
     data_sha: tuple[str, ...] = (
         "d58e7fb9e177222e53a9b62abc8410dd151dcf6d74d459434eddcaa55e310a1b",
         "cbc5927770234e471c4bd205f61f13422b3fac6f6844a83b816ff483fee2f9bd",
@@ -119,16 +135,25 @@ class SlotOrthrusRun:
 
     @property
     def output(self):
-        return self.root / self.config / self.phase
+        return self.root / self.config / (self.phase + self.attempt)
 
     @classmethod
     def experiment_configs(cls):
         return [
             SlotOrthrusData(),
             *(
-                cls(config, phase, gpus, steps, dependency, timeout)
+                cls(
+                    config,
+                    phase.name,
+                    phase.gpus,
+                    phase.steps,
+                    phase.dependency,
+                    phase.timeout_hours,
+                    interval=phase.interval,
+                    attempt=phase.attempt,
+                )
                 for config in CONFIGURATIONS
-                for phase, gpus, steps, dependency, timeout in PHASES
+                for phase in PHASES
             ),
         ]
 

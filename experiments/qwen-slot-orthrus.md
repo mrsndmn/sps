@@ -73,3 +73,5 @@ path.
   can no longer put an answer to a held-out prompt into training. The corpus built without
   this rule is discarded and the family moves to another fresh root.
 - 2026-12-10: Recorded the three 300-step short runs and the held-out comparison.
+- 2026-12-10: The full run validates and checkpoints every 1000 steps and is gated on a
+  probe repeated into a fresh output on the current code.

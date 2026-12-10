@@ -16,17 +16,14 @@ from experiments.qwen_slot_orthrus import SlotOrthrusData, SlotOrthrusRun, check
 MARKERS = {"data": "manifest.json", "probe": "probe.json", "short": "trained.json"}
 
 
-def requirements(run):
+def requirements(run, runs):
     """Output directories whose result must exist before this phase may launch."""
-    root = run.root
     if run.phase == "prepare":
         return []
-    if run.phase == "probe":
-        return [(root / "data", MARKERS["data"])]
-    return [
-        (root / "data", MARKERS["data"]),
-        (root / run.config / run.dependency, MARKERS[run.dependency]),
-    ]
+    needed = [(run.root / "data", MARKERS["data"])]
+    if run.dependency:
+        needed.append((runs[run.config, run.dependency].output, MARKERS[run.dependency]))
+    return needed
 
 
 def check_selection(run):
@@ -88,7 +85,7 @@ def main():
     settings = asdict(run)
     if args.dry:
         return jobs.print_preview(body, run.output, stage, run.phase, settings=settings)
-    for folder, marker in requirements(run):
+    for folder, marker in requirements(run, runs):
         if not (folder / marker).is_file():
             raise RuntimeError(f"Missing {marker} in {folder}")
     check_corpus(run)
