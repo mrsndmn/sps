@@ -21,11 +21,43 @@ samples rows as the recipe does.
 
 The rebuilt corpus holds 471,952 train rows of 2048 tokens, 0.97B in total, with 2,048
 validation and 2,048 test rows. By tokens the train stream is 59% chat, 25% code and 16%
-math; 65.5% of its tokens are assistant output. No training run has finished.
+math; 65.5% of its tokens are assistant output. About 5% of the rows carry no assistant
+token at all.
+
+All three short runs finished with the real path audited as frozen, at 20.3–20.6 s per
+8-GPU step. They share the data order and the sampled anchors, so their held-out scores pair
+one to one. On 32 held-out test rows (254,176 anchor-horizon pairs):
+
+| Configuration | Held-out KL | Greedy agreement with teacher | Tokens per verify round |
+|---------------|-------------|-------------------------------|-------------------------|
+| distinct_causal | 4.028 | 0.169 | 2.95 |
+| shared_causal | 4.033 | 0.168 | 2.94 |
+| shared_bidirectional | 4.034 | 0.168 | 2.93 |
+
+Tokens per verify round is the expected number the base model would commit, one plus the
+sum of the products of the per-horizon agreements; it stops growing beyond four drafts.
+
+Validation KL fell from 4.27–4.33 at step 50 to 3.92–3.93 at step 300 while agreement rose
+from 0.14 to 0.175; the curves flatten after step 200 under the short cosine schedule. For
+`distinct_causal` the agreement by horizon is 0.937 at 1, 0.647 at 2, 0.458 at 3, 0.336 at
+4, 0.154 at 8, 0.093 at 16 and 0.073 at 32, and the other two configurations stay within
+0.006 of it at every horizon. KL against the teacher grows from 0.06 nats at horizon 1 to
+4.84 at horizon 32.
 
 # Conclusions
 
-Pending.
+The embedding parameterisation and the mask do not separate the configurations at this
+budget: held-out KL differs by 0.006 and agreement by 0.001. The per-horizon embedding with
+the causal mask, the original design, stays the default.
+
+Greedy drafts already match the teacher at the first position in 94% of cases, but
+acceptance falls to a third by the fourth draft and to 7% at the thirty-second, so four
+drafts capture the accepted length available now and deeper horizons need more training.
+The 2.9 tokens per verify round is an in-domain held-out estimate on corpus rows, not a
+task-level speedup, and it is far from the 8.4 tokens per round Orthrus reports for its
+1.7B model after the full budget. Next: run the full budget on the selected configuration,
+then measure tokens per forward pass on GSM8K, MATH-500, HumanEval and MBPP in the serving
+path.
 
 # Changelog
 
@@ -40,3 +72,4 @@ Pending.
 - 2026-12-10: Reserve conversations follow the split of their prompt group, so a top-up
   can no longer put an answer to a held-out prompt into training. The corpus built without
   this rule is discarded and the family moves to another fresh root.
+- 2026-12-10: Recorded the three 300-step short runs and the held-out comparison.
