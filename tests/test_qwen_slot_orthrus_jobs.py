@@ -551,18 +551,16 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
 
     assert "trained.json" in str(launch("distinct_causal"))
     # Marker files alone do not clear the run: the corpus digests must be in code.
-    assert "data_sha" in str(launch("shared_causal"))
     original = SlotOrthrusRun.experiment_configs
-    monkeypatch.setattr(
-        SlotOrthrusRun,
-        "experiment_configs",
-        classmethod(
-            lambda cls: [
-                replace(run, data_sha=("a" * 64,) * 6) if isinstance(run, SlotOrthrusRun) else run
-                for run in original()
-            ]
-        ),
+    unrecorded = classmethod(
+        lambda cls: [
+            replace(run, data_sha=()) if isinstance(run, SlotOrthrusRun) else run
+            for run in original()
+        ]
     )
+    monkeypatch.setattr(SlotOrthrusRun, "experiment_configs", unrecorded)
+    assert "data_sha" in str(launch("shared_causal"))
+    monkeypatch.setattr(SlotOrthrusRun, "experiment_configs", original)
     assert "selection.json" in str(launch("shared_causal"))
     (tmp_path / "selection.json").write_text(json.dumps({"config": "distinct_causal"}))
     assert "selection.json" in str(launch("shared_causal"))

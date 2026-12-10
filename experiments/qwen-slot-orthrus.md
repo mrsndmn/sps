@@ -17,8 +17,11 @@ Training function: `workloads.adaptation.qwen_slot_orthrus.train`.
 The first corpus preparation kept one conversation per first user prompt. That removed most
 of math and code, where the source carries several rows per prompt, and packed 317,852 train
 rows of 0.65B tokens, 80% of them chat, against the 471,952-row target. The selection now
-samples rows as the recipe does, and the corpus is rebuilt under a new root. No training run
-has started.
+samples rows as the recipe does.
+
+The rebuilt corpus holds 471,952 train rows of 2048 tokens, 0.97B in total, with 2,048
+validation and 2,048 test rows. By tokens the train stream is 59% chat, 25% code and 16%
+math; 65.5% of its tokens are assistant output. No training run has finished.
 
 # Conclusions
 

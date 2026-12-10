@@ -86,7 +86,14 @@ class SlotOrthrusRun:
     chunk: int = 512
     backend: str = "flex_attention"
     source: str = SOURCE
-    data_sha: tuple[str, ...] = ()
+    data_sha: tuple[str, ...] = (
+        "d58e7fb9e177222e53a9b62abc8410dd151dcf6d74d459434eddcaa55e310a1b",
+        "cbc5927770234e471c4bd205f61f13422b3fac6f6844a83b816ff483fee2f9bd",
+        "31c320209da040001e6a61afdf5f05a693ad1f3751aeac7b4dd13a05ccda690d",
+        "1aa4e46d913313224082cc5d0ed88535c11c0b0d08e7eb193a8cfc9a9533aeea",
+        "b21594063cf5c2926f685840b727fb05bed60f8bce74cdd4b83fd6b00bc46e67",
+        "585a9d23ca44ea12460a9b8a32f5fcec9f127d61452c260359dbbaaf528892f5",
+    )
     root: ClassVar = ROOT
     script: ClassVar = "scripts/adaptation/qwen_slot_orthrus.py"
 
