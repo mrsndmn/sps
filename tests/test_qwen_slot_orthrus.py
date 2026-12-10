@@ -194,6 +194,17 @@ def test_block_kl_matches_the_dense_reference_and_ignores_invalid_pairs():
     assert teacher.grad is None
 
 
+def test_block_kl_without_valid_pairs_stays_in_the_graph():
+    # About 5% of packed rows hold no assistant output; their rank must still
+    # take part in every backward of a step.
+    student = torch.randn(2, 3, 7, requires_grad=True)
+    empty = torch.zeros(2, 3, dtype=torch.bool)
+    loss, count = block_kl(student, torch.randn(2, 3, 7), torch.randn(4, 7), empty, chunk=4)
+    assert count == 0 and loss.item() == 0.0 and loss.requires_grad
+    loss.backward()
+    assert student.grad is not None and student.grad.abs().sum() == 0
+
+
 def test_horizon_metrics_count_pairs_and_agreement():
     torch.manual_seed(5)
     teacher = torch.randn(1, 2, 3, 7)

@@ -225,6 +225,9 @@ def teacher_states(real, teacher):
 def block_kl(student, teacher, weight, valid, chunk):
     """Summed KL(teacher || student) over valid pairs and their count, chunked by rows."""
     rows, targets = student[valid], teacher[valid]
+    if not len(rows):
+        # A row without assistant output still has to join the gradient all-reduce.
+        return student.sum() * 0.0, 0
     total = rows.new_zeros((), dtype=torch.float32)
     for start in range(0, len(rows), chunk):
         piece = rows[start : start + chunk]
