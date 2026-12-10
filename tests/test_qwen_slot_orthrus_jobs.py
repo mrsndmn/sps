@@ -421,6 +421,36 @@ def test_export_maps_a_single_file_snapshot(tmp_path, monkeypatch):
     )
 
 
+def test_reserve_holds_only_train_conversations(monkeypatch):
+    data = replace(SlotOrthrusData(), limits=(2, 1, 1))
+    splits = dict(a="train", b="val", c="test")
+    monkeypatch.setattr(corpus, "split_for", lambda group, *args: splits[group])
+
+    def item(uuid, group):
+        return corpus.Selected(0, 0, uuid, [turn("user", group), turn("assistant", "A")], group)
+
+    chosen = {
+        "chat": [item("c1", "a"), item("c2", "b"), item("c3", "a"), item("c4", "c"), item("c5", "b")],
+        "math": [item("m1", "b"), item("m2", "a")],
+        "code": [item("k1", "a"), item("k2", "b")],
+    }
+    order = [entry for domain in corpus.DOMAINS for entry in chosen[domain]]
+    tag = {entry.uuid: number for number, entry in enumerate(order, 1)}
+    encoded = [
+        None if entry.uuid == "m1" else (np.array([tag[entry.uuid]], dtype=np.uint32), np.ones(1, dtype=np.uint8))
+        for entry in order
+    ]
+    pools, reserve = corpus.partition(data, chosen, encoded)
+    sizes = {split: {d: len(rows) for d, rows in by.items()} for split, by in pools.items()}
+    assert sizes == {
+        "train": {"chat": 1, "math": 0, "code": 1},
+        "val": {"chat": 1, "math": 0, "code": 0},
+        "test": {"chat": 0, "math": 0, "code": 0},
+    }
+    # c3 and m2 are train rows beyond their limit; held-out rows beyond a limit are dropped.
+    assert sorted(int(ids[0]) for ids, _ in reserve) == sorted([tag["c3"], tag["m2"]])
+
+
 def test_family_lists_prepare_and_three_phases_per_configuration():
     runs = family_runs("qwen-slot-orthrus")
     assert sorted(runs) == [("data", "prepare")] + sorted(

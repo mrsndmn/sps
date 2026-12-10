@@ -22,7 +22,7 @@ FILES = tuple(
 BATCH = 128
 EPOCHS = 2
 DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
-ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v2"
+ROOT = COMMON_ROOT / "qwen3-instruct-slot-orthrus-v3"
 PHASES = (
     ("probe", 8, 8, None, 1.0),
     ("short", 8, 300, "probe", 18.0),

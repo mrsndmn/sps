@@ -34,3 +34,6 @@ Pending.
   The full run additionally needs `selection.json` naming the reviewed configuration.
 - 2026-12-10: Dropped the per-prompt deduplication from the corpus selection; a prompt
   group now only fixes the split. Moved the family to a fresh artifact root.
+- 2026-12-10: Reserve conversations follow the split of their prompt group, so a top-up
+  can no longer put an answer to a held-out prompt into training. The corpus built without
+  this rule is discarded and the family moves to another fresh root.

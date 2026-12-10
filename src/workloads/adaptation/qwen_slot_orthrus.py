@@ -15,7 +15,6 @@ from transformers import AutoModelForCausalLM
 from experiments.qwen_slot_orthrus import DATA_FILES, SlotOrthrusRun, check_corpus
 from modeling.models.sps.pretrained import PretrainedSPS
 from training.checkpoint_files import link_alias
-from workloads.adaptation.nemotron_corpus import prepare
 from workloads.adaptation.qwen_slot import export
 from workloads.adaptation.qwen_slot_mtp import pristine_real_path, real_path_drift
 from workloads.adaptation.slot_anchors import (

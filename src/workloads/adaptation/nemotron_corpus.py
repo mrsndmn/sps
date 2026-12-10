@@ -199,6 +199,33 @@ def write_rows(path, rows, index, dtype):
     return int(sum(map(len, parts)))
 
 
+def partition(data, chosen, encoded):
+    """Route encoded rows by prompt group; rows beyond a limit wait as reserve.
+
+    Only train-assigned conversations may later top the corpus up, so a prompt
+    never has answers in both training and held-out rows.
+    """
+    pools = {split: {domain: [] for domain in DOMAINS} for split in SPLITS}
+    reserve, start = deque(), 0
+    for domain, limit in zip(DOMAINS, data.limits, strict=True):
+        pairs = zip(
+            chosen[domain], encoded[start : start + len(chosen[domain])], strict=True
+        )
+        start += len(chosen[domain])
+        for index, (item, row) in enumerate(pairs):
+            if row is None:
+                continue
+            split = split_for(
+                item.group, data.split_salt, data.train_fraction, data.val_boundary
+            )
+            if index >= limit:
+                if split == "train":
+                    reserve.append(row)
+                continue
+            pools[split][domain].append(row)
+    return pools, reserve
+
+
 def prepare(data, work):
     from huggingface_hub import hf_hub_download
     from transformers import AutoTokenizer
@@ -223,24 +250,7 @@ def prepare(data, work):
     items = [item for domain in DOMAINS for item in chosen[domain]]
     encoded = encode_all(tokenizer, items, data.workers)
     rejected["rendering"] = sum(row is None for row in encoded)
-
-    pools = {split: {domain: [] for domain in DOMAINS} for split in SPLITS}
-    reserve, start = deque(), 0
-    for domain, limit in zip(DOMAINS, data.limits, strict=True):
-        pairs = zip(
-            chosen[domain],
-            encoded[start : start + len(chosen[domain])],
-            strict=True,
-        )
-        start += len(chosen[domain])
-        for index, (item, row) in enumerate(pairs):
-            if row is None:
-                continue
-            if index >= limit:
-                reserve.append(row)
-                continue
-            split = split_for(item.group, data.split_salt, data.train_fraction, data.val_boundary)
-            pools[split][domain].append(row)
+    pools, reserve = partition(data, chosen, encoded)
 
     needed = data.train_rows * data.context
     available = sum(
