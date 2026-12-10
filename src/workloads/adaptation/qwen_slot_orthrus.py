@@ -125,6 +125,8 @@ def validate(model, rows, assistant, run, device):
             )
     kl, agreement, pairs = sums.cpu().unbind(1)
     total = int(pairs.sum())
+    if not total:
+        raise ValueError("No valid anchor pairs in the scored rows")
     return dict(
         kl=float(kl.sum() / total),
         agreement=float(agreement.sum() / total),
@@ -279,6 +281,8 @@ def train(run, work):
                 )
                 (loss * scale).backward()
             summed += loss.detach()
+        # The logged mean must span the whole global batch, not this rank's share.
+        dist.all_reduce(summed)
         norm = torch.nn.utils.clip_grad_norm_(trainable, run.clip)
         if not torch.isfinite(norm):
             raise RuntimeError("Nonfinite slot gradient")

@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from experiments.qwen_slot_orthrus import (
@@ -384,6 +384,30 @@ def test_export_writes_a_merged_index_for_a_sharded_snapshot(tmp_path, monkeypat
     link.write_text("stray")
     with pytest.raises(FileExistsError):
         export(model, tiny_run(), tmp_path / "model", embeddings=model.embeddings, sps_horizons=3)
+    link.unlink()
+    (tmp_path / "model" / "unrelated.bin").write_text("x")
+    with pytest.raises(FileExistsError):
+        export(model, tiny_run(), tmp_path / "model", embeddings=model.embeddings, sps_horizons=3)
+
+
+def test_export_maps_a_single_file_snapshot(tmp_path, monkeypatch):
+    snapshot = tmp_path / "snapshots" / "single"
+    snapshot.mkdir(parents=True)
+    save_file({"a": torch.zeros(2, 2)}, snapshot / "model.safetensors")
+    (snapshot / "config.json").write_text('{"model_type": "qwen3"}')
+    monkeypatch.setattr(SlotOrthrusRun, "snapshot", property(lambda self: snapshot))
+    model = tiny_model()
+    export(model, tiny_run(), tmp_path / "model", embeddings=model.embeddings, sps_horizons=3)
+    index = json.loads((tmp_path / "model" / "model.safetensors.index.json").read_text())
+    assert index["weight_map"]["a"] == "model.safetensors"
+    assert set(index["weight_map"]) == {"a", "sps_prediction_embeddings", *(
+        f"slot_weights.{layer}.weight" for layer in range(2)
+    )}
+    assert all(
+        index["weight_map"][name] == "slot.safetensors"
+        for name in index["weight_map"]
+        if name != "a"
+    )
 
 
 def test_family_lists_prepare_and_three_phases_per_configuration():

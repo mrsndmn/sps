@@ -75,6 +75,13 @@ def measure(model, rows, run, device):
 
 def export(model, run, folder, *, embeddings=None, sps_horizons=1):
     folder.mkdir(exist_ok=True)
+    known = {source.name for source in run.snapshot.iterdir()} | {
+        "config.json",
+        "slot.safetensors",
+        "model.safetensors.index.json",
+    }
+    if unexpected := {entry.name for entry in folder.iterdir()} - known:
+        raise FileExistsError(f"Unexpected files in the export: {sorted(unexpected)}")
     for source in run.snapshot.iterdir():
         if source.name == "config.json":
             continue
