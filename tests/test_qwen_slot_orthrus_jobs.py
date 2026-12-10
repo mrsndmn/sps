@@ -451,6 +451,39 @@ def test_reserve_holds_only_train_conversations(monkeypatch):
     assert sorted(int(ids[0]) for ids, _ in reserve) == sorted([tag["c3"], tag["m2"]])
 
 
+def test_batch_rows_cover_the_global_batch_once_across_nodes():
+    run = replace(tiny_run(), batch=128)
+    seen = [row for rank in range(32) for row in worker.batch_rows(run, 3, rank, 32)]
+    assert sorted(seen) == list(range(3 * 128, 4 * 128))
+    # Ranks that share a local rank on different nodes must still read different rows.
+    for local in range(4):
+        assert len({worker.batch_rows(run, 3, rank, 32)[0] for rank in range(local, 32, 4)}) == 8
+
+
+def test_local_rank_zero_on_a_later_node_is_not_the_global_rank_zero(monkeypatch):
+    from orchestration.named import mpi_publication
+
+    env = mpi_publication.mpi_environment(
+        dict(
+            SPS_MPI_NODES="8",
+            SPS_MPI_GPUS_PER_NODE="4",
+            OMPI_COMM_WORLD_SIZE="32",
+            OMPI_COMM_WORLD_RANK="20",
+            OMPI_COMM_WORLD_LOCAL_RANK="0",
+            PMIX_HOSTNAME="lm-mpi-job-abc-worker-5",
+        )
+    )
+    for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
+        monkeypatch.setenv(key, env[key])
+    rank, local, world = worker.roles()
+    # This process selects device zero like the true rank zero, but neither
+    # shards the batch like it nor writes results.
+    assert (rank, local, world) == (20, 0, 32)
+    assert rank != 0 and worker.batch_rows(replace(tiny_run(), batch=128), 0, rank, world) == [
+        20 + 32 * index for index in range(4)
+    ]
+
+
 def test_family_lists_prepare_and_three_phases_per_configuration():
     runs = family_runs("qwen-slot-orthrus")
     assert sorted(runs) == [("data", "prepare")] + sorted(

@@ -201,14 +201,34 @@ def stats(times):
     )
 
 
+def roles():
+    """Global rank, local rank and world size of this process.
+
+    The global rank shards the batch and gates rank-zero work. The local rank
+    only selects the device; the two differ on every node after the first.
+    """
+    return (
+        int(os.environ["RANK"]),
+        int(os.environ["LOCAL_RANK"]),
+        int(os.environ["WORLD_SIZE"]),
+    )
+
+
+def batch_rows(run, step, rank, world):
+    """Rows of the global batch that one rank handles."""
+    first = step * run.batch + rank
+    return [first + index * world for index in range(run.batch // world)]
+
+
 def train(run, work):
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
+    rank, local, world = roles()
+    torch.cuda.set_device(local)
+    device = torch.device("cuda", local)
     # Across nodes the other ranks wait at barriers while rank zero checks the data
     # and the kernels, which can outlast the default ten minutes.
     dist.init_process_group("nccl", timeout=timedelta(hours=1))
-    world = dist.get_world_size()
+    if (dist.get_rank(), dist.get_world_size()) != (rank, world):
+        raise ValueError("Unexpected process topology")
     if world != run.gpus or run.batch % run.gpus:
         raise ValueError("Unexpected batch topology")
     accumulation = run.batch // world
@@ -250,16 +270,15 @@ def train(run, work):
             scheduler.step()
     if pristine is not None and (drifted := real_path_drift(model, pristine)):
         raise RuntimeError(f"Checkpoint real path differs from the base model: {drifted[:3]}")
-    ddp = DDP(model, device_ids=[rank], broadcast_buffers=False)
+    ddp = DDP(model, device_ids=[local], broadcast_buffers=False)
     initial = time.monotonic()
     times, pairs, sequences = [], 0, 0
 
     for step in range(start, run.steps):
         optimizer.zero_grad(set_to_none=True)
-        first = step * run.batch + rank
         batch = [
-            microbatch(rows, assistant, first + j * world, run, device)
-            for j in range(accumulation)
+            microbatch(rows, assistant, index, run, device)
+            for index in batch_rows(run, step, rank, world)
         ]
         supervised = [int(valid.sum()) for *_, valid in batch]
         pairs += sum(supervised)
