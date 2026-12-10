@@ -48,7 +48,7 @@ class PaperBenchmarks:
     context: int = 4096
     generation_tokens: int = 256
     chunk_size: int = 64
-    runtime_commit: str = "94f7e11b17c2290beb00d8d97600dce9487f7d61"
+    runtime_commit: str = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
     architecture: str = "PaperSPSForCausalLM"
     script: ClassVar[str] = "scripts/evaluation/paper_benchmarks.py"
 
@@ -95,7 +95,7 @@ class BaseModelBenchmarks:
     context: int = 4096
     generation_tokens: int = 256
     chunk_size: int = 64
-    runtime_commit: str = "94f7e11b17c2290beb00d8d97600dce9487f7d61"
+    runtime_commit: str = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
     script: ClassVar[str] = "scripts/evaluation/paper_benchmarks.py"
     runtime: ClassVar[Path] = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
 

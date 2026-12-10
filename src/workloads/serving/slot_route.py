@@ -2,6 +2,16 @@
 
 import torch
 
+MASKS = ("causal", "bidirectional")
+
+
+def bidirectional_slots(config):
+    """Whether the trained slots read every slot of their group, not only earlier ones."""
+    mask = getattr(config, "slot_mask", "causal")
+    if mask not in MASKS:
+        raise ValueError(f"Unsupported slot mask {mask!r}")
+    return mask == "bidirectional"
+
 
 def route_prediction(projection, model, module, inputs, result):
     packed, bias = result

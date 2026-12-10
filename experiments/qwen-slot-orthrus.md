@@ -89,3 +89,6 @@ path.
 - 2026-12-10: `selection.json` lists every configuration allowed a full run, and one
   multi-node probe of the current code opens the gate for the whole family. All three
   configurations are queued on 4 instances of 4 GPUs.
+- 2026-12-10: Added serving support for the bidirectional exports. The pinned vLLM runtime
+  takes a kernel flag that lets the slot rows of a group read one another, and the slot
+  serving class passes it from the export's `slot_mask`.

@@ -152,6 +152,17 @@ def test_real_path_drift_flags_perturbed_checkpoint():
     assert real_path_drift(sps, pristine) == [target]
 
 
+def test_bidirectional_slots_reads_the_export_mask():
+    from workloads.serving.slot_route import bidirectional_slots
+
+    # Exports without a mask key predate the flag and stay causal.
+    assert bidirectional_slots(SimpleNamespace()) is False
+    assert bidirectional_slots(SimpleNamespace(slot_mask="causal")) is False
+    assert bidirectional_slots(SimpleNamespace(slot_mask="bidirectional")) is True
+    with pytest.raises(ValueError):
+        bidirectional_slots(SimpleNamespace(slot_mask="diagonal"))
+
+
 def test_route_prediction_routes_width_five_and_legacy_width_two():
     from types import SimpleNamespace
 

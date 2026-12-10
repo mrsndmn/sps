@@ -3,7 +3,8 @@
 Single-horizon exports keep the fork's semantics (the engine scores the slot
 path). Multi-horizon exports serve the frozen-backbone design: the real rows
 carry the bitwise base computation and their hidden feeds the verifier
-logits, while the slot rows draft through the SPSProposer.
+logits, while the slot rows draft through the SPSProposer. A `slot_mask` of
+`bidirectional` lets the slot rows read one another, as they were trained.
 """
 
 from functools import partial
@@ -15,7 +16,7 @@ from vllm.model_executor.models.qwen3_sps import Qwen3SPSForCausalLM
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 from vllm.v1.attention.ops.sps_prediction import sps_prediction_attention
 
-from workloads.serving.slot_route import route_prediction
+from workloads.serving.slot_route import bidirectional_slots, route_prediction
 
 
 class SlotQwen3ForCausalLM(Qwen3SPSForCausalLM):
@@ -24,6 +25,7 @@ class SlotQwen3ForCausalLM(Qwen3SPSForCausalLM):
         mode = self.config.slot_mode
         if mode not in {"q_sps", "qkv_sps"} or self.config.sps_horizons < 1:
             raise ValueError("Unsupported slot configuration")
+        self.bidirectional = bidirectional_slots(self.config)
         self.slot_weights = nn.ModuleList()
         for layer in self.model.layers:
             attention = layer.self_attn
@@ -97,6 +99,7 @@ class SlotQwen3ForCausalLM(Qwen3SPSForCausalLM):
                     attention.attn.kv_cache,
                     actual.block_table,
                     positions,
+                    bidirectional=self.bidirectional,
                 )
             joined = torch.cat(
                 (
