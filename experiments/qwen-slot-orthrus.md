@@ -25,3 +25,6 @@ Pending.
 - 2026-12-10: Added the anchored slot family — Nemotron v2 chat, math and code preparation
   with assistant masks, the anchored forward with causal and bidirectional masks,
   full-vocabulary KL, slots-only checkpoints and the named launcher.
+- 2026-12-10: Launch order is enforced by the launcher. Prepare runs first, its manifest
+  digests are then recorded in code, and every later phase refuses to submit without them.
+  The full run additionally needs `selection.json` naming the reviewed configuration.

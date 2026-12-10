@@ -262,6 +262,9 @@ def test_flex_attention_reproduces_the_dense_mask_on_cuda():
         model.set_backend("flex_attention")
         model.bidirectional = True
         _, wide = model(ids, anchors)
+        model.set_backend("sdpa")
+        _, dense_wide = model(ids, anchors)
     torch.testing.assert_close(slots, dense_slots, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(real, dense_real, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(wide, dense_wide, atol=1e-4, rtol=1e-4)
     assert not torch.equal(wide, slots)

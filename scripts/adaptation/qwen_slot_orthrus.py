@@ -11,7 +11,7 @@ import sys
 src = str(Path(__file__).resolve().parents[2] / "src")
 sys.path.insert(0, src)
 from experiments.environment import PYTHON
-from experiments.qwen_slot_orthrus import SlotOrthrusData, SlotOrthrusRun
+from experiments.qwen_slot_orthrus import SlotOrthrusData, SlotOrthrusRun, check_corpus
 
 MARKERS = {"data": "manifest.json", "probe": "probe.json", "short": "trained.json"}
 
@@ -91,6 +91,7 @@ def main():
     for folder, marker in requirements(run):
         if not (folder / marker).is_file():
             raise RuntimeError(f"Missing {marker} in {folder}")
+    check_corpus(run)
     if run.phase == "train":
         check_selection(run)
     with jobs.submission_lock():

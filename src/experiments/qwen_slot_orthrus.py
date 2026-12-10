@@ -21,6 +21,7 @@ FILES = tuple(
 )
 BATCH = 128
 EPOCHS = 2
+DATA_FILES = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
 PHASES = (
     ("probe", 8, 8, None, 1.0),
     ("short", 8, 300, "probe", 18.0),
@@ -131,3 +132,11 @@ class SlotOrthrusRun:
     @classmethod
     def launch_environment(cls, family):
         return {"SPS_EXPERIMENT_SUITE": "ar-sps-qwen3-1.7b-instruct"}
+
+
+def check_corpus(run):
+    """Fail before work starts while the corpus digests are not recorded in code."""
+    if run.phase != "prepare" and len(run.data_sha) != len(DATA_FILES):
+        raise RuntimeError(
+            f"Fill data_sha of {run.name} from the data manifest before {run.phase}"
+        )

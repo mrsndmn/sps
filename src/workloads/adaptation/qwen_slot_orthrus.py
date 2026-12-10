@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoModelForCausalLM
 
-from experiments.qwen_slot_orthrus import SlotOrthrusRun
+from experiments.qwen_slot_orthrus import DATA_FILES, SlotOrthrusRun, check_corpus
 from modeling.models.sps.pretrained import PretrainedSPS
 from training.checkpoint_files import link_alias
 from workloads.adaptation.nemotron_corpus import prepare
@@ -32,8 +32,6 @@ from workloads.adaptation.slot_anchors import (
 )
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
-DATA_FILES = ("train", "train.mask", "val", "val.mask")
-
 
 def corpus(run, split):
     """Packed rows and assistant masks of one split."""
@@ -45,10 +43,9 @@ def corpus(run, split):
 
 
 def verify_data(run):
-    if len(run.data_sha) != len(DATA_FILES) or not all(run.data_sha):
-        raise ValueError("Fill data_sha from the data manifest before training")
+    check_corpus(run)
     for name, expected in zip(DATA_FILES, run.data_sha, strict=True):
-        if digest(run.data / f"{name}.bin") != expected:
+        if not expected or digest(run.data / f"{name}.bin") != expected:
             raise ValueError(f"Wrong {name} corpus")
 
 
@@ -158,6 +155,7 @@ def identity(run):
         seed=run.seed,
         context=run.context,
         source=run.source,
+        backend=run.backend,
         data=list(run.data_sha),
     )
 
@@ -218,6 +216,7 @@ def train(run, work):
     if run.batch > len(rows) or run.steps * run.batch > run.epochs * len(rows):
         raise ValueError("Training range exceeds the corpus epoch budget")
     val_rows, val_assistant = (part[: run.val_rows] for part in corpus(run, "val"))
+    test_rows, test_assistant = (part[: run.val_rows] for part in corpus(run, "test"))
     model = load_model(run, device).eval()
     head = model.backbone.lm_head.weight
     names = dict(model.named_parameters())
@@ -342,7 +341,7 @@ def train(run, work):
             # A resume at the last step skips the milestone that writes final.pt.
             save(work / "final.pt", model, optimizer, run.steps, run)
         link_alias(work / "final.pt", work / "latest.pt")
-        final = validate(model, val_rows, val_assistant, run, device)
+        final = validate(model, test_rows, test_assistant, run, device)
         write_json(work / "heldout.json", final)
         export(
             model,

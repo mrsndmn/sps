@@ -302,10 +302,10 @@ def test_verify_data_checks_every_digest(tmp_path, monkeypatch):
         tiny_run(), data_sha=tuple(digest(tmp_path / "data" / f"{n}.bin") for n in worker.DATA_FILES)
     )
     worker.verify_data(good)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError):
         worker.verify_data(replace(good, data_sha=()))
     with pytest.raises(ValueError):
-        worker.verify_data(replace(good, data_sha=good.data_sha[:3] + ("0" * 64,)))
+        worker.verify_data(replace(good, data_sha=good.data_sha[:-1] + ("0" * 64,)))
 
 
 def test_corpus_reshapes_tokens_and_masks_into_rows(tmp_path, monkeypatch):
@@ -344,7 +344,8 @@ def test_identity_follows_the_training_inputs_only():
     assert worker.identity(run) == worker.identity(
         replace(run, phase="train", timeout_hours=1.0, interval=5)
     )
-    assert worker.identity(run) != worker.identity(replace(run, data_sha=("a", "b", "c", "d")))
+    assert worker.identity(run) != worker.identity(replace(run, backend="sdpa"))
+    assert worker.identity(run) != worker.identity(replace(run, data_sha=("a",) * 6))
     assert worker.identity(run) != worker.identity(replace(run, config="shared_bidirectional"))
 
 
@@ -354,6 +355,7 @@ def test_export_writes_a_merged_index_for_a_sharded_snapshot(tmp_path, monkeypat
     (snapshot / "model-00001-of-00002.safetensors").write_bytes(b"shard")
     (snapshot / "model-00002-of-00002.safetensors").write_bytes(b"shard")
     (snapshot / "config.json").write_text('{"model_type": "qwen3"}')
+    (snapshot / "merges.txt").write_text("mergeable")
     (snapshot / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors"}})
     )
@@ -371,6 +373,17 @@ def test_export_writes_a_merged_index_for_a_sharded_snapshot(tmp_path, monkeypat
         3,
         24,
     )
+    # Anything but the merged weight map found in the export is an error, not kept.
+    link = tmp_path / "model" / "merges.txt"
+    assert link.resolve() == snapshot / "merges.txt"
+    link.unlink()
+    link.symlink_to(snapshot / "config.json")
+    with pytest.raises(FileExistsError):
+        export(model, tiny_run(), tmp_path / "model", embeddings=model.embeddings, sps_horizons=3)
+    link.unlink()
+    link.write_text("stray")
+    with pytest.raises(FileExistsError):
+        export(model, tiny_run(), tmp_path / "model", embeddings=model.embeddings, sps_horizons=3)
 
 
 def test_family_lists_prepare_and_three_phases_per_configuration():
@@ -472,6 +485,21 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
         return caught.value
 
     assert "trained.json" in str(launch("distinct_causal"))
+    # Marker files alone do not clear the run: the corpus digests must be in code.
+    assert "data_sha" in str(launch("shared_causal"))
+    original = SlotOrthrusRun.experiment_configs
+    monkeypatch.setattr(
+        SlotOrthrusRun,
+        "experiment_configs",
+        classmethod(
+            lambda cls: [
+                replace(run, data_sha=("a" * 64,) * 6) if isinstance(run, SlotOrthrusRun) else run
+                for run in original()
+            ]
+        ),
+    )
+    assert "selection.json" in str(launch("shared_causal"))
+    (tmp_path / "selection.json").write_text(json.dumps({"config": "distinct_causal"}))
     assert "selection.json" in str(launch("shared_causal"))
     (tmp_path / "selection.json").write_text(json.dumps({"config": "shared_causal"}))
     assert isinstance(launch("shared_causal"), Submitted)

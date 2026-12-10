@@ -79,8 +79,13 @@ def export(model, run, folder, *, embeddings=None, sps_horizons=1):
         if source.name == "config.json":
             continue
         target = folder / source.name
-        if target.is_symlink() and target.resolve() == source.resolve():
+        if target.is_symlink():
+            if target.resolve() != source.resolve():
+                raise FileExistsError(f"{target} already points at another file")
             continue
+        # Only the merged weight map below is ever written here as a regular file.
+        if target.exists() and source.name != "model.safetensors.index.json":
+            raise FileExistsError(f"Unexpected file in the export: {target}")
         if not target.exists():
             target.symlink_to(source.resolve())
     config = json.loads((run.snapshot / "config.json").read_text())
