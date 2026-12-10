@@ -87,6 +87,13 @@ External artifacts root:
   gate versus the base-alone engine), `evaluated.json` (full paper protocol)
   and `serving.json` (base-vs-MTP sweep and spec counters); `train/` holds the
   frozen-backbone audit and held-out horizon NLL.
+- Anchored slot drafting with a distillation recipe (post-trained Qwen3-1.7B,
+  in progress): `qwen3-instruct-slot-orthrus-v3/data/manifest.json` records the
+  packed corpus and its digests; `<config>/probe-r3/`, `<config>/short/` and
+  `<config>/train/` hold `probe.json`, `metrics.jsonl`, `heldout.json`,
+  `trained.json` and the serving export of each run. Designs live in
+  `src/experiments/qwen_slot_orthrus.py`, records in
+  `experiments/qwen-slot-orthrus.md`. The paper reserves only the full-run table.
 
 Serving definitions live in `src/experiments/vllm_sps_config.py`, `src/experiments/instruct_config.py`
 (sampling), `scripts/serving/vllm_sps_train.py`, `src/workloads/serving/vllm_sps_evaluate.py`, `scripts/serving/serving_benchmark.py`

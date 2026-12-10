@@ -148,6 +148,8 @@ Faster non-thinking decoding co-occurs with shorter outputs and higher draft acc
 No quality-preserving acceleration claim follows from this pilot. SPS-MTP thinking accuracy is 63\%, versus 70\% for the same SPS verifier without speculation; its non-thinking accuracy is 59\%, versus 55\%. For AR/EAGLE-3 the corresponding accuracies are 62/62\% and 57/63\%. Thinking output-cap rates are 13/18\% for SPS/SPS-MTP and 24/26\% for AR/EAGLE-3; non-thinking cap rates are 1/1\% and 7/5\%, respectively. Mode-dependent sampling, a small fixed question set and output truncation limit the quality interpretation. A fixed-length decode study, repeated quality seeds, broader tasks and a same-verifier comparison of draft methods remain separate follow-up experiments.
 
 \section{Slot-projection MTP with a frozen backbone}\label{app:slot-mtp}
+The design sits between draft-head and self-speculative methods. Speculative decoding verifies drafted tokens in one target pass \citep{leviathan2023fast,chen2023accelerating}, with tree-structured drafts in later systems \citep{miao2024specinfer}. Draft heads add lightweight trainable prediction modules next to a target that stays frozen when decoding \citep{cai2024medusa,ankner2024hydra,li2024eagle,li2024eagle2,li2025eagle3,gloeckle2024better,deepseek2024v3}. Self-speculative decoding drafts from the target's own computation and verifies with the full model \citep{zhang2024draft,elhoushi2024layerskip,liu2024kangaroo}. Here the draft rows are computed by the frozen backbone through separate slot projections, and verification is the unchanged real path, as in lossless self-speculation.
+
 The two slot-projection arms of the base Qwen3-1.7B-Base family replace the query ($q$-SPS) or query/key/value ($qkv$-SPS) projections with frozen \emph{real} and trainable \emph{slot} copies. For multi-token prediction we interleave four horizon rows per real-token row and keep the backbone, including every real projection, bitwise frozen for the entire run: the first stage trains only the new horizon embeddings, the second trains only the SPS side (the prediction projection and the slot weights). A per-weight audit after training confirms the real-token path is unchanged.
 
 After 3,277 steps on eight A100s, held-out horizon NLL (nat/token) is 2.53/4.47/5.36/5.82 for $q$-SPS and 2.51/4.34/5.22/5.70 for $qkv$-SPS (horizons one through four). Horizon one held its parent quality (2.519/2.510 before adaptation).
@@ -156,10 +158,9 @@ Because the real-token path is the base model by construction, one checkpoint se
 
 Table~\ref{tab:slot-mtp-benchmarks} reports the full paper benchmark protocol on Qwen3-1.7B-Base for the slot-projection parents and the MTP arms. The MTP arms verify with the frozen base, so their scores track the base row within BF16 noise; the identical first four task scores of the two arms reflect the shared frozen verifier. The width-2 parents are the non-speculative slot-projection checkpoints, included for context.
 
-\begin{table}[t]
+\begin{table*}[t]
 \centering
 \small
-\setlength{\tabcolsep}{3pt}
 \begin{tabular}{lrrrrr}
 \toprule
 Model & ARC-Easy & HellaSwag & LAMBADA & MMLU & GSM8K\\
@@ -173,14 +174,13 @@ $qkv$-SPS MTP (self-speculative) & 68.39 & 66.41 & 65.15 & 62.45 & 63.68\\
 \end{tabular}
 \caption{Full paper benchmark protocol on Qwen3-1.7B-Base. The MTP arms are served self-speculatively with the frozen base as verifier. Percent accuracy (acc\_norm for ARC-Easy and HellaSwag); one GPU per evaluation job.}
 \label{tab:slot-mtp-benchmarks}
-\end{table}
+\end{table*}
 
 Table~\ref{tab:slot-mtp-serving} reports the decode sweep on one A100-SXM4-80GB per job, eager mode, one request at a time, against the base-alone engine served by the same runtime. $A_i$ is the share of draft rounds accepting the $i$-th proposal. $qkv$-SPS drafts better at every horizon, consistent with its lower held-out NLL, and reaches 1.35$\times$ tokens per second.
 
-\begin{table}[t]
+\begin{table*}[t]
 \centering
 \small
-\setlength{\tabcolsep}{3pt}
 \begin{tabular}{lrrrrrrr}
 \toprule
 Model & Base tok/s & MTP tok/s & Speedup & Accept. & $A_1$ & $A_2$ & $A_3$\\
@@ -191,9 +191,33 @@ $qkv$-SPS MTP & 46.01 & 61.95 & 1.35$\times$ & 54.2 & 76.3 & 54.8 & 31.5\\
 \end{tabular}
 \caption{Self-speculative decode sweep versus the base-alone engine: greedy decoding, 128-token samples after two warmup requests. Accept. is the percentage of proposed tokens accepted; $A_i$ is the percentage of draft rounds accepting the $i$-th proposal.}
 \label{tab:slot-mtp-serving}
-\end{table}
+\end{table*}
 
 These speedups are modest relative to the earlier SPS-MTP pilot: this is a different, base-model family in eager mode without CUDA graphs, and the verifier equals the original Qwen3-1.7B-Base rather than a jointly adapted SPS model. The sweep is a short fixed-decode workload, not production throughput; the precision-sensitivity observations of Appendix~\ref{app:serving} apply here as well.
+
+\section{Anchored slot drafting with a distillation recipe}\label{app:anchored}
+This family is still running. The section reserves its place and holds no result.
+
+The design keeps the frozen-backbone rule of Appendix~\ref{app:slot-mtp} and changes what the slot rows see and how they are trained. Drafting moves from the interleaved layout, where every position carries horizon rows, to anchored drafting: each 2048-token sequence carries 32 horizon rows at 256 anchor positions sampled where the next token is assistant output. The loss is the forward KL divergence over the full vocabulary between the slot row's distribution and the frozen teacher's distribution at the corresponding real position, the objective Orthrus uses for its diffusion view \citep{nguyen2026orthrus}. The corpus is Nemotron-Post-Training-Dataset-v2 \citep{nathawani2025nemotron}, restricted to chat, math and code and rendered with the non-thinking Qwen3 chat template \citep{yang2025qwen3}. Only the slot copies of the query, key and value projections and the horizon embeddings train: 235M parameters, 11.6\% of the model.
+
+Three designs are compared on the post-trained Qwen3-1.7B. The first gives every horizon its own embedding and keeps the causal slot mask, the design of Appendix~\ref{app:slot-mtp}. The second shares one embedding across horizons under the same mask. The third shares the embedding and lets the horizon rows of one anchor attend to each other, as the draft block of Orthrus does.
+
+Table~\ref{tab:anchored-full} is reserved for the full two-epoch runs. Its task-level columns are to be fixed once the serving evaluation is designed; the candidates are GSM8K, MATH-500 \citep{hendrycks2021math}, HumanEval \citep{chen2021humaneval} and MBPP \citep{austin2021mbpp}, the tasks on which Orthrus reports tokens per forward pass. Until then the only available comparisons are held-out corpus measures, which come from the training distribution and are not task-level speedups.
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{llccc}
+\toprule
+Horizon embeddings & Mask & KL & Agreement & Tokens per round\\
+\midrule
+Per-horizon & Causal & -- & -- & --\\
+Shared & Causal & -- & -- & --\\
+Shared & Bidirectional & -- & -- & --\\
+\bottomrule
+\end{tabular}
+\caption{Anchored slot drafting on post-trained Qwen3-1.7B, full two-epoch runs. Pending. KL and greedy agreement with the frozen teacher are held-out corpus measures; tokens per round is the expected number of committed tokens under greedy verification. Task-level serving columns are to be added.}
+\label{tab:anchored-full}
+\end{table*}
 
 \section{Fixed-weight DFlash mask ablation}\label{app:dflash-mask}
 We use the published five-layer DFlash-b16 drafter \citep{chen2026dflash} with
@@ -397,6 +421,6 @@ The compute comparison includes the difference in training topology.
 The observed acceptance gain is based on one training seed.
 
 \section{Evidence and draft scope}
-The code registries are the single source of experimental configuration. Base runs use \texttt{scripts/adaptation/ar\_sps\_config.py}; instruction, scheduling and continuation runs use the corresponding \texttt{instruct}, \texttt{sched} and \texttt{extend} configuration modules. Serving definitions, training, timing and aggregation use the \texttt{vllm\_sps} and \texttt{serving\_graphs} script families. Training and evaluation workers are separate. The accompanying draft README and Russian appendix notes list source paths, measured evidence locations and pinned serving revisions.
+The code registries are the single source of experimental configuration. Base runs use \texttt{scripts/adaptation/}\allowbreak\texttt{ar\_sps\_config.py}; instruction, scheduling and continuation runs use the corresponding \texttt{instruct}, \texttt{sched} and \texttt{extend} configuration modules. Serving definitions, training, timing and aggregation use the \texttt{vllm\_sps} and \texttt{serving\_graphs} script families. Training and evaluation workers are separate. The accompanying draft README and Russian appendix notes list source paths, measured evidence locations and pinned serving revisions.
 
-This draft includes the shared-backbone vLLM MTP pilot and the frozen-backbone slot-projection MTP results, but excludes the earlier alternative speculative prototypes and the long base-training follow-up. The remaining full benchmark tables, complete model/data bibliography and publication-ready uncertainty analysis are not yet incorporated. The expanded correctness diagnostics are follow-up evaluation jobs; the serving throughput and quality tables retain the original BF16 measurements.
+This draft includes the shared-backbone vLLM MTP pilot and the frozen-backbone slot-projection MTP results, reserves a table for the anchored-drafting follow-up whose designs live in \texttt{src/experiments/}\allowbreak\texttt{qwen\_slot\_orthrus.py}, and excludes the earlier alternative speculative prototypes and the long base-training follow-up. The remaining full benchmark tables and publication-ready uncertainty analysis are not yet incorporated. The expanded correctness diagnostics are follow-up evaluation jobs; the serving throughput and quality tables retain the original BF16 measurements.
