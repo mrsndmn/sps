@@ -105,9 +105,12 @@ ARMS = (
     # of the pending token, then the backbone verifies them.
     Arm("orthrus-31", "orthrus", 31),
     Arm("orthrus-8", "orthrus", 8),
+    # One trained export serves any draft count below its horizon: eight drafts
+    # match `eagle3-8` and `orthrus-8`, thirty-one take the whole trained group.
     *(
-        Arm(f"slot-{config}-8", "slots", 8, config)
+        Arm(f"slot-{config}-{drafts}", "slots", drafts, config)
         for config in ("distinct_causal", "shared_causal", "shared_bidirectional")
+        for drafts in (8, 31)
     ),
 )
 

@@ -42,3 +42,5 @@ Pending.
   per step whatever the offered draft count, and `orthrus-8` runs the full 32-row block,
   so those arms measure acceptance at eight drafts, not the speed of a block trained at
   eight.
+- 2026-12-10: Each slot export is served at eight and at thirty-one drafts, the whole
+  trained group; narrower exports are an open question until the full runs finish.
