@@ -65,10 +65,18 @@ def launch_body(run, stage):
 
 
 def check_selection(run):
-    """The full run starts only for the configuration recorded after the short runs."""
+    """The full run starts only for configurations recorded after the short runs."""
     selection = run.root / "selection.json"
-    if not selection.is_file() or json.loads(selection.read_text()).get("config") != run.config:
+    recorded = json.loads(selection.read_text()).get("configs", ()) if selection.is_file() else ()
+    if run.config not in recorded:
         raise RuntimeError(f"Record {run.config} in {selection} after reviewing the short runs")
+
+
+def check_probe(runs):
+    """One probe of the current code must have run across nodes before any full run."""
+    probes = [run for (_, phase), run in runs.items() if phase == "probe" and run.nodes > 1]
+    if not any((run.output / "probe.json").is_file() for run in probes):
+        raise RuntimeError(f"Missing probe.json in {probes[0].output}")
 
 
 def main():
@@ -107,6 +115,7 @@ def main():
             raise RuntimeError(f"Missing {marker} in {folder}")
     check_corpus(run)
     if run.phase == "train":
+        check_probe(runs)
         check_selection(run)
     with jobs.submission_lock():
         receipt = jobs.SubmissionBatch(commit).submit(

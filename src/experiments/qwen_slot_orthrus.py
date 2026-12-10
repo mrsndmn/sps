@@ -42,8 +42,9 @@ class Phase:
     gpus: int = 8
 
 
-# The probe is repeated on the current code across nodes before the full run is
-# allowed. The full run takes fewer instances so that it starts sooner.
+# The probe is repeated on the current code across nodes before any full run is
+# allowed; the launcher checks it once for the whole family. The full run takes
+# fewer instances so that it starts sooner.
 PHASES = (
     Phase(
         "probe",
@@ -59,7 +60,7 @@ PHASES = (
     Phase(
         "train",
         EPOCHS * (471_952 // BATCH),
-        ("short", "probe"),
+        ("short",),
         96.0,
         1000,
         nodes=TRAIN_NODES,

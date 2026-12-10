@@ -495,9 +495,9 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
         ("shared", "causal"),
         ("shared", "bidirectional"),
     }
-    full = SlotOrthrusRun("shared_bidirectional", "train", 8, 7374, ("short", "probe"))
+    full = SlotOrthrusRun("shared_bidirectional", "train", 16, 7374, ("short",), nodes=4)
     assert (full.embeddings, full.mask) == ("shared", "bidirectional")
-    assert full.dependencies == ("short", "probe")
+    assert full.dependencies == ("short",)
     assert SlotOrthrusData().train_rows * SlotOrthrusData().context == 966_557_696
     assert list(SlotOrthrusData().limits) == [200_000, 200_000, 175_000]
     assert Counter(name.split("/")[1].split("-")[0] for name in SlotOrthrusData().files) == {
@@ -614,11 +614,14 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
         return caught.value
 
     assert "trained.json" in str(launch("distinct_causal"))
-    # The full run also needs the probe of the current code, not an older one.
+    # Every full run needs its own short run and one multi-node probe of the current
+    # code; the probe may come from another configuration.
+    assert table["shared_causal", "train"].dependencies == ("short",)
     assert "probe.json" in str(launch("shared_causal"))
-    assert table["shared_causal", "probe"].output.name == "probe-r3"
-    table["shared_causal", "probe"].output.mkdir(parents=True)
-    (table["shared_causal", "probe"].output / "probe.json").write_text("{}")
+    probe = table["distinct_causal", "probe"].output
+    assert probe.name == "probe-r3"
+    probe.mkdir(parents=True)
+    (probe / "probe.json").write_text("{}")
     # Marker files alone do not clear the run: the corpus digests must be in code.
     original = SlotOrthrusRun.experiment_configs
     unrecorded = classmethod(
@@ -631,7 +634,9 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
     assert "data_sha" in str(launch("shared_causal"))
     monkeypatch.setattr(SlotOrthrusRun, "experiment_configs", original)
     assert "selection.json" in str(launch("shared_causal"))
-    (tmp_path / "selection.json").write_text(json.dumps({"config": "distinct_causal"}))
+    (tmp_path / "selection.json").write_text(json.dumps({"configs": ["distinct_causal"]}))
     assert "selection.json" in str(launch("shared_causal"))
-    (tmp_path / "selection.json").write_text(json.dumps({"config": "shared_causal"}))
+    (tmp_path / "selection.json").write_text(
+        json.dumps({"configs": ["distinct_causal", "shared_causal"]})
+    )
     assert isinstance(launch("shared_causal"), Submitted)
