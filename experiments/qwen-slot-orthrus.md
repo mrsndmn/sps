@@ -89,6 +89,10 @@ path.
 - 2026-12-10: `selection.json` lists every configuration allowed a full run, and one
   multi-node probe of the current code opens the gate for the whole family. All three
   configurations are queued on 4 instances of 4 GPUs.
+- 2026-12-10: Added the fourth cell of the embedding-by-mask table,
+  `distinct_bidirectional`, with one embedding per horizon under the bidirectional mask.
+  A full run no longer requires its own short run; the reviewed selection is the gate.
+  The new configuration is queued for its full run without a probe or a short run.
 - 2026-12-10: Added serving support for the bidirectional exports. The pinned vLLM runtime
   takes a kernel flag that lets the slot rows of a group read one another, and the slot
   serving class passes it from the export's `slot_mask`.

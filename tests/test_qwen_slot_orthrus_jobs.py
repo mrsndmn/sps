@@ -494,10 +494,11 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
         ("distinct", "causal"),
         ("shared", "causal"),
         ("shared", "bidirectional"),
+        ("distinct", "bidirectional"),
     }
-    full = SlotOrthrusRun("shared_bidirectional", "train", 16, 7374, ("short",), nodes=4)
-    assert (full.embeddings, full.mask) == ("shared", "bidirectional")
-    assert full.dependencies == ("short",)
+    full = SlotOrthrusRun("distinct_bidirectional", "train", 16, 7374, (), nodes=4)
+    assert (full.embeddings, full.mask) == ("distinct", "bidirectional")
+    assert full.dependencies == ()
     assert SlotOrthrusData().train_rows * SlotOrthrusData().context == 966_557_696
     assert list(SlotOrthrusData().limits) == [200_000, 200_000, 175_000]
     assert Counter(name.split("/")[1].split("-")[0] for name in SlotOrthrusData().files) == {
@@ -540,6 +541,7 @@ def preview(*args, env=None):
         ("distinct_causal", "probe", "a100.4gpu", 8),
         ("shared_causal", "short", "a100.8gpu", 1),
         ("shared_bidirectional", "train", "a100.4gpu", 4),
+        ("distinct_bidirectional", "train", "a100.4gpu", 4),
     ],
 )
 def test_native_preview_matches_the_named_launcher(name, phase, instance, nodes):
@@ -589,12 +591,8 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
     monkeypatch.setattr(SlotOrthrusRun, "root", tmp_path)
     monkeypatch.setenv("SPS_EXPERIMENT_SUITE", SUITE)
     table = {(run.name, run.phase): run for run in SlotOrthrusRun.experiment_configs()}
-    for folder, marker in (
-        (tmp_path / "data", "manifest.json"),
-        (table["shared_causal", "short"].output, "trained.json"),
-    ):
-        folder.mkdir(parents=True)
-        (folder / marker).write_text("{}")
+    (tmp_path / "data").mkdir(parents=True)
+    (tmp_path / "data" / "manifest.json").write_text("{}")
 
     class Submitted(Exception):
         pass
@@ -613,11 +611,10 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
             )
         return caught.value
 
-    assert "trained.json" in str(launch("distinct_causal"))
-    # Every full run needs its own short run and one multi-node probe of the current
-    # code; the probe may come from another configuration.
-    assert table["shared_causal", "train"].dependencies == ("short",)
-    assert "probe.json" in str(launch("shared_causal"))
+    # A full run needs neither its own probe nor its own short run: one multi-node
+    # probe of the current code covers the family, from any configuration.
+    assert table["distinct_bidirectional", "train"].dependencies == ()
+    assert "probe.json" in str(launch("distinct_bidirectional"))
     probe = table["distinct_causal", "probe"].output
     assert probe.name == "probe-r3"
     probe.mkdir(parents=True)
@@ -631,12 +628,12 @@ def test_full_run_launches_only_for_the_reviewed_configuration(tmp_path, monkeyp
         ]
     )
     monkeypatch.setattr(SlotOrthrusRun, "experiment_configs", unrecorded)
-    assert "data_sha" in str(launch("shared_causal"))
+    assert "data_sha" in str(launch("distinct_bidirectional"))
     monkeypatch.setattr(SlotOrthrusRun, "experiment_configs", original)
-    assert "selection.json" in str(launch("shared_causal"))
+    assert "selection.json" in str(launch("distinct_bidirectional"))
     (tmp_path / "selection.json").write_text(json.dumps({"configs": ["distinct_causal"]}))
-    assert "selection.json" in str(launch("shared_causal"))
+    assert "selection.json" in str(launch("distinct_bidirectional"))
     (tmp_path / "selection.json").write_text(
-        json.dumps({"configs": ["distinct_causal", "shared_causal"]})
+        json.dumps({"configs": ["distinct_causal", "distinct_bidirectional"]})
     )
-    assert isinstance(launch("shared_causal"), Submitted)
+    assert isinstance(launch("distinct_bidirectional"), Submitted)

@@ -10,6 +10,7 @@ CONFIGURATIONS = {
     "distinct_causal": ("distinct", "causal"),
     "shared_causal": ("shared", "causal"),
     "shared_bidirectional": ("shared", "bidirectional"),
+    "distinct_bidirectional": ("distinct", "bidirectional"),
 }
 SOURCE = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 DATASET = "nvidia/Nemotron-Post-Training-Dataset-v2"
@@ -43,8 +44,9 @@ class Phase:
 
 
 # The probe is repeated on the current code across nodes before any full run is
-# allowed; the launcher checks it once for the whole family. The full run takes
-# fewer instances so that it starts sooner.
+# allowed; the launcher checks it once for the whole family. A full run depends
+# on the corpus and on the reviewed selection only, and takes fewer instances so
+# that it starts sooner.
 PHASES = (
     Phase(
         "probe",
@@ -60,7 +62,7 @@ PHASES = (
     Phase(
         "train",
         EPOCHS * (471_952 // BATCH),
-        ("short",),
+        (),
         96.0,
         1000,
         nodes=TRAIN_NODES,
