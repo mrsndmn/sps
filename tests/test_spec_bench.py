@@ -106,9 +106,9 @@ def test_engine_arguments_follow_the_drafting_method(tmp_path, monkeypatch):
     export = tmp_path / "shared_causal" / "train" / "model"
     export.mkdir(parents=True)
     (export / "config.json").write_text(json.dumps(dict(sps_horizons=32)))
-    slots = bench.engine_arguments(family.SpecBenchEval("slot-shared_causal-8", "mbpp"))
+    slots = bench.engine_arguments(family.SpecBenchEval("slot-shared_causal-31", "mbpp"))
     assert slots["model"] == str(export)
-    assert slots["speculative_config"] == dict(method="custom_class", model=family.PROPOSER, num_speculative_tokens=8)
+    assert slots["speculative_config"] == dict(method="custom_class", model=family.PROPOSER, num_speculative_tokens=31)
     long = family.Arm("slot-greedy", "slots", 32, "shared_causal")
     with pytest.raises(ValueError):
         bench.engine_arguments(replace(family.SpecBenchEval("slot-greedy", "mbpp"), arms=(long,)))
@@ -261,10 +261,10 @@ def test_family_lists_data_and_every_arm_per_task():
     assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert family.SpecBenchEval("eagle3-8", "math500").name == "eagle3-8-math500"
-    # Every trained configuration is served from its own export at both draft lengths.
+    # Every trained configuration is served from its own export, as its whole trained group.
     slots = [arm for arm in family.ARMS if arm.method == "slots"]
     assert {arm.export for arm in slots} == set(qwen_slot_orthrus.CONFIGURATIONS)
-    assert sorted(arm.drafts for arm in slots if arm.export == "distinct_bidirectional") == [8, 31]
+    assert all(arm.drafts == 31 for arm in slots)
 
 
 def preview(*args, env=None):
@@ -339,11 +339,11 @@ def test_arms_wait_for_their_inputs_and_weights(tmp_path, monkeypatch):
     assert "config.json" in str(launch("eagle3-8", "gsm8k"))
     touch(eagle)
     assert isinstance(launch("eagle3-8", "gsm8k"), Submitted)
-    assert "trained.json" in str(launch("slot-shared_bidirectional-8", "mbpp"))
+    assert "trained.json" in str(launch("slot-shared_bidirectional-31", "mbpp"))
     touch(slots / "shared_bidirectional" / "train" / "trained.json")
-    assert "config.json" in str(launch("slot-shared_bidirectional-8", "mbpp"))
+    assert "config.json" in str(launch("slot-shared_bidirectional-31", "mbpp"))
     touch(slots / "shared_bidirectional" / "train" / "model" / "config.json")
-    assert isinstance(launch("slot-shared_bidirectional-8", "mbpp"), Submitted)
+    assert isinstance(launch("slot-shared_bidirectional-31", "mbpp"), Submitted)
     assert "weights.json" in str(launch("orthrus-8", "gsm8k"))
     touch(tmp_path / "orthrus-weights" / "weights.json")
     assert "config.json" in str(launch("orthrus-8", "gsm8k"))

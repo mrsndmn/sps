@@ -84,3 +84,4 @@ at eight. The slot arms wait for the training exports.
   trained group; narrower exports are an open question until the full runs finish.
 - 2026-12-10: Baselines complete on all four tasks; an independent review of the
   serving commit returned APPROVE.
+- 2026-12-11: Dropped the eight-draft slot arms. An export computes all its slot rows at every step whatever the offered draft count, so each configuration is served only as its whole trained group, at thirty-one drafts.

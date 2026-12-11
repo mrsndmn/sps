@@ -107,12 +107,13 @@ ARMS = (
     # of the pending token, then the backbone verifies them.
     Arm("orthrus-31", "orthrus", 31),
     Arm("orthrus-8", "orthrus", 8),
-    # One trained export serves any draft count below its horizon: eight drafts
-    # match `eagle3-8` and `orthrus-8`, thirty-one take the whole trained group.
+    # One trained export serves its whole trained group. Its rows are computed
+    # in full at every step whatever the offered draft count, so a narrower arm
+    # would measure acceptance at eight drafts but not the speed of a narrower
+    # block; the group is therefore served whole, at thirty-one drafts.
     *(
-        Arm(f"slot-{config}-{drafts}", "slots", drafts, config)
+        Arm(f"slot-{config}-31", "slots", 31, config)
         for config in qwen_slot_orthrus.CONFIGURATIONS
-        for drafts in (8, 31)
     ),
 )
 
