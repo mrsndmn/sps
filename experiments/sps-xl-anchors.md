@@ -58,6 +58,14 @@ arm's level. Validation KL falls from 3.153 to 2.854 in the causal arm and from 
 2.950 in the SPS arm, changing by less than 0.001 over the last 50 steps in both. Greedy
 top-1 against the corpus text is 0.154 and 0.157, with each teacher at 0.49.
 
+The `qkvon` cells repeat both arms with the output projection copies, on one instance of two
+GPUs. Their probes passed: the stand-in check agreed with each model's own prediction at
+every anchor, with the same largest log-prob drift as the first cells, 0.056 for the causal
+cell and 0.054 for the SPS cell, because every output copy starts at the frozen projection.
+A step took 22.8 s in the causal cell and 24.8 s in the SPS cell, twice the first cells' time
+on half the ranks, each row gave 1,020 valid anchor-horizon pairs, and peak memory was 41.6
+and 44.0 GiB per GPU against 38.7 and 41.1 before.
+
 # Conclusions
 
 Pretraining with predict tokens transfers to the anchored drafter, but only as a solved
