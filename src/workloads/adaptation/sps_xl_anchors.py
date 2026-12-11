@@ -360,7 +360,9 @@ def train(run: DraftProbe, work):
         measured = torch.tensor([*stats(times).values(), pairs / max(1, sequences)], device=device)
         dist.all_reduce(measured, op=dist.ReduceOp.MAX)
         if rank == 0:
-            write_json(work / "probe.json", dict(run=identity(run), gpus=world, nodes=run.nodes, sanity=report, seconds=dict(zip(("max", "median"), measured[:2].tolist(), strict=True)), pairs_per_sequence=float(measured[2]), peak_memory_bytes=torch.cuda.max_memory_allocated(device)))
+            # The cell name tells the trainable set apart; the identity is shared
+            # with the cell's arm so that the first cells' checkpoints keep resuming.
+            write_json(work / "probe.json", dict(run=identity(run), cell=run.name, gpus=world, nodes=run.nodes, sanity=report, seconds=dict(zip(("max", "median"), measured[:2].tolist(), strict=True)), pairs_per_sequence=float(measured[2]), peak_memory_bytes=torch.cuda.max_memory_allocated(device)))
     elif rank == 0:
         if not torch.equal(fingerprint(backbone), pristine):
             raise RuntimeError("Backbone changed during training")
@@ -372,6 +374,7 @@ def train(run: DraftProbe, work):
             work / "trained.json",
             dict(
                 run=identity(run),
+                cell=run.name,
                 heldout=heldout,
                 seconds=stats(times),
                 trainable=sum(parameter.numel() for parameter in trainable),
