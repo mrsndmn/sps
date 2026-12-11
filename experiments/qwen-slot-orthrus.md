@@ -58,7 +58,8 @@ tokens from eight drafts and no more from thirty-two. The other three configurat
 still running or queued.
 
 Tokens per verify round above counts the first draft as slot 1 of a group anchored on the
-pending token. The fused serving loop cannot use that slot: it reuses slots 2..k+1 of the
+pending token. The fused serving loop, retired on 2026-12-11, could not use that slot: it
+reused slots 2..k+1 of the
 group before the pending token, so its first draft is a horizon-2 prediction. From the same
 agreements, that loop was to commit 2.08 tokens per round after 300 steps and 2.55 after two
 epochs, against 2.95 and 3.40 for the anchored loop. The anchored count is what the two-pass
@@ -121,3 +122,5 @@ MBPP in the serving path.
 - 2026-12-11: The held-out and validation reports record `round_tokens` for both serving
   loops, computed from the per-horizon agreements. The count reported before described only
   the loop anchored on the pending token; the fused loop reads one horizon further.
+- 2026-12-11: Retired the fused serving loop. The exports are served speculatively only by
+  the anchored pass, and the single-horizon serving class refuses a speculative config.

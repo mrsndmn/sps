@@ -106,27 +106,35 @@ def test_engine_arguments_follow_the_drafting_method(tmp_path, monkeypatch):
     export = tmp_path / "shared_causal" / "train" / "model"
     export.mkdir(parents=True)
     (export / "config.json").write_text(json.dumps(dict(sps_horizons=32)))
-    slots = bench.engine_arguments(family.SpecBenchEval("slot-shared_causal-31", "mbpp"))
-    assert slots["model"] == str(export)
-    assert slots["speculative_config"] == dict(method="custom_class", model=family.PROPOSER, num_speculative_tokens=31)
     anchored = bench.engine_arguments(family.SpecBenchEval("slot-anchored-shared_causal-8", "mbpp"))
     assert anchored["model"] == str(export)
     assert anchored["speculative_config"] == dict(method="custom_class", model=family.ANCHORED_PROPOSER, num_speculative_tokens=8)
     # The anchored arm serves the copy staged under its own class name.
     served = tmp_path / "served"
     assert bench.engine_arguments(family.SpecBenchEval("slot-anchored-shared_causal-8", "mbpp"), served=served)["model"] == str(served)
-    long = family.Arm("slot-greedy", "slots", 32, "shared_causal")
+    long = family.Arm("slot-greedy", "anchored_slots", 32, "shared_causal")
     with pytest.raises(ValueError):
         bench.engine_arguments(replace(family.SpecBenchEval("slot-greedy", "mbpp"), arms=(long,)))
     with pytest.raises(ValueError):
-        bench.engine_arguments(
-            replace(
-                family.SpecBenchEval("slot-greedy", "mbpp"),
-                arms=(family.Arm("slot-greedy", "anchored_slots", 32, "shared_causal"),),
-            )
-        )
-    with pytest.raises(ValueError):
         bench.engine_arguments(replace(family.SpecBenchEval("odd", "mbpp"), arms=(family.Arm("odd", "oracle", 1),)))
+
+
+def test_the_fused_slot_loop_stays_retired():
+    # No arm drafts through the fork's fused proposer; the slot arms are the
+    # anchored ones under names of their own.
+    assert {arm.method for arm in family.ARMS} == {None, "eagle3", "anchored_slots", "orthrus"}
+    names = {run.arm for run in family.SpecBenchEval.experiment_configs() if isinstance(run, family.SpecBenchEval)}
+    assert not [name for name in names if name.startswith("slot-") and not name.startswith("slot-anchored-")]
+    # Nothing a job can launch names that proposer, outside the older families
+    # that run in their own runtime.
+    older = {"src/workloads/serving/vllm_sps_evaluate.py", "src/workloads/serving/serving_runtime.py"}
+    offenders = [
+        str(path.relative_to(REPO))
+        for folder in ("src", "scripts")
+        for path in sorted((REPO / folder).rglob("*.py"))
+        if "sps_proposer" in path.read_text() and str(path.relative_to(REPO)) not in older
+    ]
+    assert offenders == []
 
 
 def test_anchored_export_renames_only_the_architecture(tmp_path):
@@ -140,13 +148,22 @@ def test_anchored_export_renames_only_the_architecture(tmp_path):
     (export / "config.json").write_text(json.dumps(config))
     model = bench.anchored_export(export, tmp_path / "work")
     served = json.loads((model / "config.json").read_text())
-    assert served == dict(config, architectures=[family.ANCHORED_ARCHITECTURE])
+    assert served == dict(config, architectures=[family.ANCHORED_ARCHITECTURE], sps_export=str(export))
     assert sorted(path.name for path in model.iterdir()) == ["config.json", "slot.safetensors", "tokenizer.json"]
     # Weights link through to what the export's own links resolve to.
     assert all((model / name).read_bytes() == b"weights" for name in ("slot.safetensors", "tokenizer.json"))
     # A retry finds the copy in place.
     assert bench.anchored_export(export, tmp_path / "work") == model
     assert json.loads((export / "config.json").read_text()) == config
+    # Another export never inherits the links of the first.
+    other = tmp_path / "other" / "model"
+    other.mkdir(parents=True)
+    (other / "slot.safetensors").write_bytes(b"other weights")
+    (other / "config.json").write_text(json.dumps(dict(config, slot_mask="bidirectional")))
+    rebuilt = bench.anchored_export(other, tmp_path / "work")
+    assert rebuilt == model and (rebuilt / "slot.safetensors").read_bytes() == b"other weights"
+    assert sorted(path.name for path in model.iterdir()) == ["config.json", "slot.safetensors"]
+    assert json.loads((model / "config.json").read_text())["slot_mask"] == "bidirectional"
 
 
 def orthrus_checkpoint(tmp_path, monkeypatch, *, frozen=True, complete=True):
@@ -294,11 +311,8 @@ def test_family_lists_data_and_every_arm_per_task():
     assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert family.SpecBenchEval("eagle3-8", "math500").name == "eagle3-8-math500"
-    # Every trained configuration is served from its own export, as its whole trained group.
-    slots = [arm for arm in family.ARMS if arm.method == "slots"]
-    assert {arm.export for arm in slots} == set(qwen_slot_orthrus.CONFIGURATIONS)
-    assert all(arm.drafts == 31 for arm in slots)
-    # The anchored pass cuts a causal group at its last read slot; a bidirectional
+    # Every trained configuration is served from its own export by the anchored
+    # loop, which cuts a causal group at its last read slot; a bidirectional
     # group always needs every trained slot.
     anchored = {}
     for arm in family.ARMS:
@@ -383,11 +397,6 @@ def test_arms_wait_for_their_inputs_and_weights(tmp_path, monkeypatch):
     assert "config.json" in str(launch("eagle3-8", "gsm8k"))
     touch(eagle)
     assert isinstance(launch("eagle3-8", "gsm8k"), Submitted)
-    assert "trained.json" in str(launch("slot-shared_bidirectional-31", "mbpp"))
-    touch(slots / "shared_bidirectional" / "train" / "trained.json")
-    assert "config.json" in str(launch("slot-shared_bidirectional-31", "mbpp"))
-    touch(slots / "shared_bidirectional" / "train" / "model" / "config.json")
-    assert isinstance(launch("slot-shared_bidirectional-31", "mbpp"), Submitted)
     assert "trained.json" in str(launch("slot-anchored-distinct_causal-8", "mbpp"))
     touch(slots / "distinct_causal" / "train" / "trained.json")
     assert "config.json" in str(launch("slot-anchored-distinct_causal-8", "mbpp"))

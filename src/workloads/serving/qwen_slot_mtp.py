@@ -2,10 +2,11 @@
 
 The trained checkpoints keep the real path bitwise frozen, so the verifier is
 the base Qwen3 and the SPS side (slot projections plus horizon heads) only
-drafts. The greedy gate asserts the emitted stream equals the base model
-served by the same runtime without speculative decoding, then the paper
-benchmark protocol is scored with the speculative engine and a decode sweep
-measures the speedup over the base model alone.
+drafts, from a slot group anchored on the pending token. The greedy gate
+asserts the emitted stream equals the base model served by the same runtime
+without speculative decoding, then the paper benchmark protocol is scored with
+the speculative engine and a decode sweep measures the speedup over the base
+model alone.
 """
 
 from dataclasses import replace
@@ -25,6 +26,7 @@ from workloads.evaluation.paper_benchmarks import (
     fewshot_prefixes,
     write_json,
 )
+from workloads.evaluation.spec_bench import anchored_export
 
 
 def base_reference(run, work):
@@ -242,15 +244,25 @@ def counter_deltas(before, after):
     return deltas
 
 
+ARCHITECTURE = "AnchoredSlotQwen3ForCausalLM"
+
+
 def speculative_config(run):
     return {
         "method": "custom_class",
-        "model": "vllm.v1.spec_decode.sps_proposer.SPSProposer",
+        "model": "workloads.serving.qwen_slot_anchored.AnchoredSlotProposer",
         "num_speculative_tokens": run.horizons - 1,
     }
 
 
-def eval_worker(run, work):
+def served_export(run, work):
+    """The export as the benchmark loads it: under the anchored class, from a copy."""
+    bench = run.benchmarks()
+    return replace(bench, model=anchored_export(bench.model, work))
+
+
+def speculative_engine(served, config):
+    """Build the speculative engine; log stats stay on for the spec-decode counters."""
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     # The runtime launcher strips PYTHONPATH to the fork's site-packages; the
     # registry inspection subprocess needs the repo src to import the class.
@@ -261,10 +273,13 @@ def eval_worker(run, work):
     )
     from vllm import ModelRegistry
 
-    architecture = "SlotQwen3ForCausalLM"
     ModelRegistry.register_model(
-        architecture, "workloads.serving.qwen_slot:SlotQwen3ForCausalLM"
+        ARCHITECTURE, "workloads.serving.qwen_slot_anchored:AnchoredSlotQwen3ForCausalLM"
     )
+    return Evaluator(served, speculative_config=config, disable_log_stats=False)
+
+
+def eval_worker(run, work):
     bench = run.benchmarks()
     if (run.runtime / "source-commit.txt").read_text().strip() != bench.runtime_commit:
         raise RuntimeError("Unexpected vLLM runtime")
@@ -283,12 +298,8 @@ def eval_worker(run, work):
     del base_engine.model
     torch.cuda.empty_cache()
 
-    # Log stats must be on for the spec-decode counters at the end.
-    engine = Evaluator(
-        bench,
-        speculative_config=speculative_config(run),
-        disable_log_stats=False,
-    )
+    served = served_export(run, work)
+    engine = speculative_engine(served, speculative_config(run))
     parity = verify_stream(engine, base_parity)
     write_json(
         work / "parity.json",
@@ -299,12 +310,12 @@ def eval_worker(run, work):
         ),
     )
     evaluate(
-        bench,
+        served,
         work,
-        architecture=architecture,
+        architecture=ARCHITECTURE,
         engine=engine,
         serving_source=[
-            Path(__file__).with_name("qwen_slot.py"),
+            Path(__file__).with_name("qwen_slot_anchored.py"),
             Path(__file__).with_name("slot_route.py"),
         ],
     )

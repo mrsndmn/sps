@@ -48,8 +48,8 @@ Accuracy by string comparison, non-thinking, with this benchmark's instruction:
 | orthrus-8 | 0.321 | 0.652 |
 | orthrus-31 | 0.334 | 0.646 |
 
-The two-epoch `distinct_causal` export, served as its whole trained group at thirty-one
-drafts (commit `19d2833`, one A100, single request, greedy):
+The two-epoch `distinct_causal` export, served by the fused loop, since retired, as its whole
+trained group at thirty-one drafts (commit `19d2833`, one A100, single request, greedy):
 
 | Task | tok/s | Ratio to plain | Tokens per round | ms per round | Accepted drafts per round |
 |---|---|---|---|---|---|
@@ -113,8 +113,8 @@ three configurations have not been served.
 - 2026-12-11: Dropped the eight-draft slot arms. An export computes all its slot rows at every step whatever the offered draft count, so each configuration is served only as its whole trained group, at thirty-one drafts.
 - 2026-12-11: Recorded the `distinct_causal` export at thirty-one drafts on all four tasks; an independent review of the commit that dropped the eight-draft slot method returned APPROVE.
 - 2026-12-11: Added the anchored slot arms, `slot-anchored-<config>-8` and `-31` for the
-  causal configurations and `-31` for the bidirectional ones; the fused arms stay as the
-  control. The backbone verifies with its standard forward and one slot group, anchored on
+  causal configurations and `-31` for the bidirectional ones. The backbone verifies with its
+  standard forward and one slot group, anchored on
   the pending token, drafts in its own pass, so the first draft is slot 1 and reads the
   anchor; a causal group is cut at its last read slot, a bidirectional one keeps every slot
   and redoes its anchor row with a second kernel call. Local checks on the full
@@ -139,3 +139,9 @@ three configurations have not been served.
   - The greedy stream equals the plain stream on 13 of 31 prompts for either anchored arm
     (10 for the fused arm at eight drafts); every first divergence is a near-tie of the plain
     model, its top-two margin at most 0.25 nat in bf16.
+- 2026-12-11: Retired the fused slot arms and the method behind them. Their names are
+  unknown to the native CLI and to the named launcher, and a test keeps the fork's fused
+  proposer out of everything a job can launch, apart from the older families that run in
+  their own runtime. The published `slot-distinct_causal-31` results above stay as the
+  record of that loop. The staged copy of an export now remembers which export it serves
+  and is rebuilt when another one is staged into the same place.

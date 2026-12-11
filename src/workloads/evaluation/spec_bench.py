@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 
@@ -16,7 +17,7 @@ from workloads.evaluation.paper_benchmarks import digest, write_json
 # The pinned runtime's wrapper keeps only the fork's packages on the path.
 REPO_SRC = Path(__file__).resolve().parents[2]
 RUNTIME_COMMIT = PaperBenchmarks.experiment_configs()[0].runtime_commit
-ARCHITECTURE = "SlotQwen3ForCausalLM"
+# The slot export is served under the anchored class from a copy of its own.
 ANCHORED_ARCHITECTURE = "AnchoredSlotQwen3ForCausalLM"
 
 
@@ -249,15 +250,20 @@ def anchored_export(export, work):
     export, work = Path(export), Path(work)
     work.mkdir(parents=True, exist_ok=True)
     model = work / "anchored-model"
+    config = model / "config.json"
+    # Links left by another export would silently load its weights.
+    if config.exists() and json.loads(config.read_text()).get("sps_export") != str(export):
+        shutil.rmtree(model)
     model.mkdir(exist_ok=True)
     for source in export.iterdir():
         if source.name != "config.json" and not (model / source.name).exists():
             (model / source.name).symlink_to(source.resolve())
     write_json(
-        model / "config.json",
+        config,
         dict(
             json.loads((export / "config.json").read_text()),
             architectures=[ANCHORED_ARCHITECTURE],
+            sps_export=str(export),
         ),
     )
     return model
@@ -300,13 +306,11 @@ def engine_arguments(run, *, served=None):
             model=str(eagle_head()),
             num_speculative_tokens=arm.drafts,
         )
-    elif arm.method in ("slots", "anchored_slots"):
-        export = slot_export(run)
-        proposer = family.PROPOSER if arm.method == "slots" else family.ANCHORED_PROPOSER
+    elif arm.method == "anchored_slots":
         arguments.update(
-            model=str(served or export),
+            model=str(served or slot_export(run)),
             speculative_config=dict(
-                method="custom_class", model=proposer, num_speculative_tokens=arm.drafts
+                method="custom_class", model=family.ANCHORED_PROPOSER, num_speculative_tokens=arm.drafts
             ),
         )
     elif arm.method == "orthrus":
@@ -329,7 +333,6 @@ def build_engine(run, served=None):
     from vllm import LLM, ModelRegistry
 
     serving = {
-        "slots": ("qwen_slot", ARCHITECTURE),
         "anchored_slots": ("qwen_slot_anchored", ANCHORED_ARCHITECTURE),
         "orthrus": ("orthrus", family.ORTHRUS_ARCHITECTURE),
     }

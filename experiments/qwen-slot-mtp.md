@@ -12,11 +12,15 @@ new horizon embeddings, the second tunes the SPS side (prediction, slot weights)
 Training function: `workloads.adaptation.qwen_slot_mtp.train`.
 
 Evaluation function: `workloads.serving.qwen_slot_mtp.eval_worker` — the vLLM
-engine returns the real-row hidden (verifier = base Qwen3) while the slot rows
-draft through the SPSProposer; a greedy gate against the base-alone engine
+engine verifies with its standard forward (verifier = base Qwen3) while one
+slot group, anchored on the pending token, drafts through the
+`AnchoredSlotProposer`; a greedy gate against the base-alone engine
 precedes the paper benchmark protocol and a decode sweep versus base-alone.
 
 # Results
+
+The serving numbers below were measured with the earlier fused loop, retired on
+2026-12-11, and were not re-run.
 
 Both arms trained 3277 steps with the real path audited bitwise frozen
 (`frozen_backbone: true`). Heldout per-horizon NLL (test slice): q_sps
@@ -66,3 +70,8 @@ horizon, consistent with its lower heldout NLL).
 - 2026-12-09: Both self-speculative evals completed — parity gate passed, all
   five benchmarks scored, q_sps 1.22x / qkv_sps 1.35x tokens per second over
   the base-alone engine.
+- 2026-12-11: The evaluation drafts through the anchored pass; the fused loop
+  is retired and its single-horizon class refuses a speculative config. A
+  local run of the migrated evaluation on both existing exports passed the
+  greedy gate and decoded 73.6 against 47.9 tok/s (`qkv_sps`) and 64.2 against
+  45.0 (`q_sps`) on three GSM8K prompts of 64 tokens each.

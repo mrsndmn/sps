@@ -171,6 +171,8 @@ def serving(monkeypatch):
     kernel.validate_sps_context = lambda *args: checked.append(args)
     qwen3 = ModuleType("vllm.model_executor.models.qwen3")
     qwen3.Qwen3ForCausalLM = Target
+    qwen3_sps = ModuleType("vllm.model_executor.models.qwen3_sps")
+    qwen3_sps.Qwen3SPSForCausalLM = Target
     triton = ModuleType("vllm.v1.attention.backends.triton_attn")
     triton.TritonAttentionMetadata = type("TritonAttentionMetadata", (), {})
     forward = ModuleType("vllm.forward_context")
@@ -192,6 +194,7 @@ def serving(monkeypatch):
         {
             "vllm.forward_context": forward,
             "vllm.model_executor.models.qwen3": qwen3,
+            "vllm.model_executor.models.qwen3_sps": qwen3_sps,
             "vllm.v1.attention.backends.triton_attn": triton,
             "vllm.v1.attention.ops.sps_prediction": kernel,
         }
@@ -331,3 +334,15 @@ def test_proposer_refuses_another_target_or_a_longer_draft(serving):
         module.AnchoredSlotProposer(config(seqs=2))
     with pytest.raises(RuntimeError):
         module.AnchoredSlotProposer(config()).propose([[1]], np.array([2]), None)
+
+
+def test_single_horizon_class_refuses_speculative_decoding(serving, monkeypatch):
+    monkeypatch.delitem(sys.modules, "workloads.serving.qwen_slot", raising=False)
+    module = importlib.import_module("workloads.serving.qwen_slot")
+    plain = config(mask="causal")
+    plain.speculative_config = None
+    model = module.SlotQwen3ForCausalLM(vllm_config=plain)
+    # Its slot rows still go through the trained projection.
+    assert len(first_layer(model).qkv_proj._forward_hooks) == 1
+    with pytest.raises(ValueError, match="retired"):
+        module.SlotQwen3ForCausalLM(vllm_config=config())

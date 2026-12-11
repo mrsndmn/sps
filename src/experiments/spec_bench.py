@@ -26,8 +26,7 @@ TOKENIZER_FILES = (
     "merges.txt",
     "generation_config.json",
 )
-PROPOSER = "vllm.v1.spec_decode.sps_proposer.SPSProposer"
-# The served names of the anchored slot export and of its two-pass proposer.
+# The served names of the slot export and of its two-pass proposer.
 ANCHORED_ARCHITECTURE = "AnchoredSlotQwen3ForCausalLM"
 ANCHORED_PROPOSER = "workloads.serving.qwen_slot_anchored.AnchoredSlotProposer"
 # The served name of the Orthrus checkpoint and of its two-pass proposer.
@@ -110,17 +109,9 @@ ARMS = (
     # of the pending token, then the backbone verifies them.
     Arm("orthrus-31", "orthrus", 31),
     Arm("orthrus-8", "orthrus", 8),
-    # One trained export serves its whole trained group. Its rows are computed
-    # in full at every step whatever the offered draft count, so a narrower arm
-    # would measure acceptance at eight drafts but not the speed of a narrower
-    # block; the group is therefore served whole, at thirty-one drafts.
-    *(
-        Arm(f"slot-{config}-31", "slots", 31, config)
-        for config in qwen_slot_orthrus.CONFIGURATIONS
-    ),
-    # The anchored loop drafts from one group in its own pass. A causal export
-    # is exact when cut at its last read slot, so eight drafts are served too; a
-    # bidirectional group always needs every trained slot.
+    # One trained export serves as the anchored loop. A causal export is exact
+    # when its group is cut at the last read slot, so eight drafts are served
+    # too; a bidirectional group always needs every trained slot.
     *(
         Arm(f"slot-anchored-{config}-{drafts}", "anchored_slots", drafts, config)
         for config in qwen_slot_orthrus.CONFIGURATIONS

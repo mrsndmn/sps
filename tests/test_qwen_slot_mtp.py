@@ -377,7 +377,8 @@ def test_speculative_config_matches_run_horizons():
     run = SlotMTPRun("q_sps", "eval", 1, 3277, "train")
     config = speculative_config(run)
     assert config["method"] == "custom_class"
-    assert config["model"] == "vllm.v1.spec_decode.sps_proposer.SPSProposer"
+    # Drafts come from the group anchored on the pending token.
+    assert config["model"] == "workloads.serving.qwen_slot_anchored.AnchoredSlotProposer"
     assert config["num_speculative_tokens"] == 3
 
 
