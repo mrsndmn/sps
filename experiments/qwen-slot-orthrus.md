@@ -129,3 +129,8 @@ MBPP in the serving path.
   query and key norms joins the q, k, v copies of each layer. The block input, loss and
   schedule stay those of the family and the exports are served by the anchored pass. The
   decision is recorded in `docs/adr/0004`. No run launched.
+- 2026-12-12: Checked the anchored pass on a twinned export in the pinned runtime. The export
+  was untrained with its twins within five percent of the frozen weights. Against the
+  training forward on 24 corpus rows used as prompts, none of the 162 pairs with a reference
+  margin of 0.5 nat or more disagreed, at a mean KL of 0.002; a reference on the frozen
+  weights instead of the twins disagreed on 23 of 180 such pairs.
