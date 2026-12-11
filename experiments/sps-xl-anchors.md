@@ -22,15 +22,55 @@ Both probes passed on two nodes of two GPUs, four ranks in total. The stand-in c
 agreed with each model's own prediction at every anchor, with a largest log-prob drift of
 0.056 for the causal arm and 0.054 for the SPS arm. A step took 11.5 s in the causal arm
 and 12.7 s in the SPS arm, each row gave 1,020 valid anchor-horizon pairs, and peak memory
-was 38.7 and 41.1 GiB per GPU. The 300-step runs are queued, one per arm, and project to
-about 65–70 minutes each.
+was 38.7 and 41.1 GiB per GPU.
+
+Both 300-step runs finished on the same two nodes at 11.6 s and 12.6 s per step, with the
+real path audited unchanged. They share the data order and the sampled anchors, so their
+scores pair one to one on 32 held-out rows (32,649 anchor-horizon pairs). The untrained
+drafters are measured on the same rows.
+
+| Arm | Held-out KL | Greedy agreement with teacher | Tokens per verify round |
+|-----|-------------|-------------------------------|-------------------------|
+| Causal, untrained | 7.566 | 0.045 | 1.25 |
+| SPS, untrained | 5.287 | 0.170 | 2.03 |
+| Causal, 300 steps | 2.877 | 0.255 | 2.27 |
+| SPS, 300 steps | 2.949 | 0.263 | 2.40 |
+
+Tokens per verify round is the expected number the base model would commit, one plus the
+running products of the per-horizon agreements, with the first draft read from horizon 1.
+
+Agreement by horizon after 300 steps, horizons 1 to 8: causal 0.860, 0.383, 0.222, 0.141,
+0.126, 0.113, 0.094, 0.103; SPS 0.949, 0.381, 0.213, 0.141, 0.126, 0.112, 0.091, 0.089.
+KL at the first horizon is 0.107 for the causal arm and 0.012 for the SPS arm; at horizons
+2 to 8 the SPS arm's KL is higher, by 0.07 to 0.14 at every horizon. Before training the
+SPS drafter already agrees with its teacher at the first horizon in 99.6% of pairs at a KL
+below 0.001 and stays at chance beyond it, while the causal drafter starts at 0.238.
+Training lowers the SPS first horizon to 0.949 and raises its horizons 2 to 8 to the causal
+arm's level. Validation KL falls from 3.153 to 2.854 in the causal arm and from 3.226 to
+2.950 in the SPS arm, changing by less than 0.001 over the last 50 steps in both. Greedy
+top-1 against the corpus text is 0.154 and 0.157, with each teacher at 0.49.
 
 # Conclusions
 
-To be written after the runs.
+Pretraining with predict tokens transfers to the anchored drafter, but only as a solved
+first horizon. The SPS arm starts with its first draft matching the teacher without any
+training and ends the short budget 0.09 ahead in first-horizon agreement, which is the
+whole of its lead of 0.13 tokens per verify round. The deeper horizons are learned no
+faster and no better than on the causal model: their agreement is equal within 0.014 and
+their KL is slightly worse. The first horizon also drifts away from its pretrained solution
+during training, from 0.996 to 0.949, so the shared projection copies have to serve the
+pretrained first horizon and the new deeper horizons at once.
+
+These are in-domain estimates on pretraining rows under independent greedy acceptance,
+not task-level speedups, and KL is taken against a different teacher in each arm, so
+agreement is the cleaner cross-arm measure. Both curves are flat at the end of this budget
+under its short schedule. The next questions are whether a longer budget with a matching
+schedule separates the arms at horizons 2 to 8, and whether the first horizon can keep its
+pretrained solution while the others learn.
 
 # Changelog
 
+- 2026-12-11: Recorded the two 300-step runs and the untrained drafters of both arms.
 - 2026-12-11: Added the family. Two passes per group of rows: the frozen model
   runs its own forward and its block inputs and final states are kept, then the
   horizon rows attend the real-row keys and values through the trainable copies.
