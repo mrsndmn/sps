@@ -17,6 +17,7 @@ from workloads.evaluation.paper_benchmarks import digest, write_json
 REPO_SRC = Path(__file__).resolve().parents[2]
 RUNTIME_COMMIT = PaperBenchmarks.experiment_configs()[0].runtime_commit
 ARCHITECTURE = "SlotQwen3ForCausalLM"
+ANCHORED_ARCHITECTURE = "AnchoredSlotQwen3ForCausalLM"
 
 
 def gsm8k_rows(records):
@@ -243,7 +244,35 @@ def orthrus_export(run, work):
     return record
 
 
-def engine_arguments(run):
+def anchored_export(export, work):
+    """Serve a slot export under the anchored class: only the architecture name changes."""
+    export, work = Path(export), Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    model = work / "anchored-model"
+    model.mkdir(exist_ok=True)
+    for source in export.iterdir():
+        if source.name != "config.json" and not (model / source.name).exists():
+            (model / source.name).symlink_to(source.resolve())
+    write_json(
+        model / "config.json",
+        dict(
+            json.loads((export / "config.json").read_text()),
+            architectures=[ANCHORED_ARCHITECTURE],
+        ),
+    )
+    return model
+
+
+def slot_export(run):
+    """The training family's serving export behind a slot arm."""
+    export = family.SLOT_ROOT / run.definition.export / "train" / "model"
+    horizons = json.loads((export / "config.json").read_text())["sps_horizons"]
+    if run.definition.drafts >= horizons:
+        raise ValueError("Requested draft length exceeds the trained horizons")
+    return export
+
+
+def engine_arguments(run, *, served=None):
     """Single-request settings shared by every arm, plus its drafting method."""
     arm = run.definition
     arguments = dict(
@@ -271,15 +300,13 @@ def engine_arguments(run):
             model=str(eagle_head()),
             num_speculative_tokens=arm.drafts,
         )
-    elif arm.method == "slots":
-        export = family.SLOT_ROOT / arm.export / "train" / "model"
-        horizons = json.loads((export / "config.json").read_text())["sps_horizons"]
-        if arm.drafts >= horizons:
-            raise ValueError("Requested draft length exceeds the trained horizons")
+    elif arm.method in ("slots", "anchored_slots"):
+        export = slot_export(run)
+        proposer = family.PROPOSER if arm.method == "slots" else family.ANCHORED_PROPOSER
         arguments.update(
-            model=str(export),
+            model=str(served or export),
             speculative_config=dict(
-                method="custom_class", model=family.PROPOSER, num_speculative_tokens=arm.drafts
+                method="custom_class", model=proposer, num_speculative_tokens=arm.drafts
             ),
         )
     elif arm.method == "orthrus":
@@ -298,17 +325,21 @@ def engine_arguments(run):
     return arguments
 
 
-def build_engine(run):
+def build_engine(run, served=None):
     from vllm import LLM, ModelRegistry
 
-    serving = {"slots": ("qwen_slot", ARCHITECTURE), "orthrus": ("orthrus", family.ORTHRUS_ARCHITECTURE)}
+    serving = {
+        "slots": ("qwen_slot", ARCHITECTURE),
+        "anchored_slots": ("qwen_slot_anchored", ANCHORED_ARCHITECTURE),
+        "orthrus": ("orthrus", family.ORTHRUS_ARCHITECTURE),
+    }
     if run.definition.method in serving:
         # The runtime wrapper strips PYTHONPATH to the fork's site-packages, and
         # the registry inspects the class in a subprocess of its own.
         os.environ["PYTHONPATH"] = os.pathsep.join([str(REPO_SRC), os.environ.get("PYTHONPATH", "")])
         module, architecture = serving[run.definition.method]
         ModelRegistry.register_model(architecture, f"workloads.serving.{module}:{architecture}")
-    arguments = engine_arguments(run)
+    arguments = engine_arguments(run, served=served)
     if run.definition.method is not None:
         # Per-request acceptance counts come from the scheduler itself. The global
         # counters are logged once per engine step, which differs between mechanisms.
@@ -518,7 +549,10 @@ def evaluate(run, work):
     pending = [pair for pair in zip(rows, prompts, strict=True) if pair[0]["id"] not in done]
     deltas = {}
     if pending:
-        llm = build_engine(run)
+        served = None
+        if run.definition.method == "anchored_slots":
+            served = anchored_export(slot_export(run), work)
+        llm = build_engine(run, served)
         generate(llm, rows[0], prompts[0][:8], 8)
         before = counters(llm)
         with path.open("a") as stream:

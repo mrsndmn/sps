@@ -23,7 +23,7 @@ def requirements(run):
     if run.phase == "prepare":
         return []
     needed = [(run.data, "manifest.json")]
-    if run.definition.method == "slots":
+    if run.definition.method in ("slots", "anchored_slots"):
         needed.append((SLOT_ROOT / run.definition.export / "train", "trained.json"))
     if run.definition.method == "orthrus":
         needed.append((run.weights, "weights.json"))
@@ -40,7 +40,7 @@ def check_weights(run):
         paths.append(
             HF_HOME / f"hub/models--{EAGLE.replace('/', '--')}/snapshots/{EAGLE_REVISION}/config.json"
         )
-    if method == "slots":
+    if method in ("slots", "anchored_slots"):
         paths.append(SLOT_ROOT / run.definition.export / "train" / "model" / "config.json")
     if method == "orthrus":
         paths.append(run.weights / "model" / "config.json")

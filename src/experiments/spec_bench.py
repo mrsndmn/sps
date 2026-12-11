@@ -27,6 +27,9 @@ TOKENIZER_FILES = (
     "generation_config.json",
 )
 PROPOSER = "vllm.v1.spec_decode.sps_proposer.SPSProposer"
+# The served names of the anchored slot export and of its two-pass proposer.
+ANCHORED_ARCHITECTURE = "AnchoredSlotQwen3ForCausalLM"
+ANCHORED_PROPOSER = "workloads.serving.qwen_slot_anchored.AnchoredSlotProposer"
 # The served name of the Orthrus checkpoint and of its two-pass proposer.
 ORTHRUS_ARCHITECTURE = "OrthrusQwen3ForCausalLM"
 ORTHRUS_PROPOSER = "workloads.serving.orthrus.OrthrusProposer"
@@ -114,6 +117,14 @@ ARMS = (
     *(
         Arm(f"slot-{config}-31", "slots", 31, config)
         for config in qwen_slot_orthrus.CONFIGURATIONS
+    ),
+    # The anchored loop drafts from one group in its own pass. A causal export
+    # is exact when cut at its last read slot, so eight drafts are served too; a
+    # bidirectional group always needs every trained slot.
+    *(
+        Arm(f"slot-anchored-{config}-{drafts}", "anchored_slots", drafts, config)
+        for config in qwen_slot_orthrus.CONFIGURATIONS
+        for drafts in ((8, 31) if qwen_slot_orthrus.CONFIGURATIONS[config][1] == "causal" else (31,))
     ),
 )
 
