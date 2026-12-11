@@ -5,12 +5,10 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
-import shlex
 import sys
 
 src = str(Path(__file__).resolve().parents[2] / "src")
 sys.path.insert(0, src)
-from experiments.environment import PYTHON
 from experiments.qwen_slot_orthrus import SlotOrthrusData, SlotOrthrusRun, check_corpus
 
 MARKERS = {"data": "manifest.json", "probe": "probe.json", "short": "trained.json"}
@@ -27,41 +25,11 @@ def requirements(run, runs):
 
 
 def launch_body(run, stage):
-    """The MLSpace payload: one torchrun per single node, or one MPI process per GPU."""
     from orchestration import mlspace_launch as jobs
 
-    per_node = run.gpus // run.nodes
-    body = jobs.payload(
-        "train", run.name, stage, "d.tarasov", "mrsndmn", training_gpus=per_node
-    )
-    worker = [run.script, run.name, run.phase, "--worker"]
-    if run.phase == "prepare":
-        commands = [[str(PYTHON), *worker, "prepare"]]
-    elif run.nodes > 1:
-        # MLSpace starts `per_node` processes on every node as MPI ranks, and the
-        # publication wrapper hands every rank its rendezvous environment.
-        body.update(n_workers=run.nodes, processes_per_worker=per_node)
-        body["env_variables"].update(
-            SPS_MPI_NODES=str(run.nodes), SPS_MPI_GPUS_PER_NODE=str(per_node)
-        )
-        commands = [[str(PYTHON), *worker, "train"]]
-    else:
-        commands = [
-            [
-                str(PYTHON),
-                "-m",
-                "torch.distributed.run",
-                "--standalone",
-                f"--nproc-per-node={run.gpus}",
-                *worker,
-                "train",
-            ]
-        ]
-    body.update(
-        script=" && ".join(shlex.join(cmd) for cmd in commands),
-        job_desc=f"sps-qwen-slot-orthrus {run.name} {run.phase} #d.tarasov @mrsndmn",
-    )
-    return body
+    from experiments.job_payload import training_payload
+
+    return training_payload(jobs, run, stage, "qwen-slot-orthrus")
 
 
 def check_selection(run):
