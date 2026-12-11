@@ -102,3 +102,5 @@ pretrained solution while the others learn.
   available in the cluster. A rank now takes half of each step's batch instead of a
   quarter; the data order, the anchors and the loss are unchanged, and a step takes
   about twice the time.
+- 2026-12-12: Both `qkvon` probes passed on one instance of two GPUs and their
+  300-step runs were queued from the same commit.
