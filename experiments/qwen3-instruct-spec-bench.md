@@ -48,6 +48,24 @@ Accuracy by string comparison, non-thinking, with this benchmark's instruction:
 | orthrus-8 | 0.321 | 0.652 |
 | orthrus-31 | 0.334 | 0.646 |
 
+The two-epoch `distinct_causal` export, served as its whole trained group at thirty-one
+drafts (commit `19d2833`, one A100, single request, greedy):
+
+| Task | tok/s | Ratio to plain | Tokens per round | ms per round | Accepted drafts per round |
+|---|---|---|---|---|---|
+| GSM8K | 53.9 | 1.19 | 3.48 | 64.5 | 2.48 |
+| MATH-500 | 48.2 | 1.07 | 4.23 | 87.8 | 3.23 |
+| HumanEval | 65.7 | 1.43 | 4.68 | 71.3 | 3.71 |
+| MBPP | 55.0 | 1.18 | 3.26 | 59.3 | 2.31 |
+
+Decode took 103 minutes on GSM8K and 128 on MATH-500, against 28.5 and 25.0 for
+`orthrus-31`. String accuracy is 411 of 1319 (0.312) on GSM8K and 322 of 500 (0.644) on
+MATH-500, against 0.324 and 0.650 for plain decoding and 0.318–0.334 and 0.638–0.652 for
+the baselines; the GSM8K gap to plain decoding is about one standard error of the
+difference. The conditional acceptance of the first draft is 0.67–0.75, where
+`orthrus-31` has 0.92–0.95, and it stays near 0.7 at every later position, so a long tail
+of drafts is rarely reached. `orthrus-31` needs 37 ms per round.
+
 # Conclusions
 
 Orthrus is the baseline to beat on this model: 3.2–5.6 times plain decoding with 5.5–9.3
@@ -57,7 +75,15 @@ within the spread of near-tie numerics, so no arm loses answers; `eagle3-8` and
 `orthrus-8` even stored streams of equal length on all four tasks.
 
 `orthrus-8` computes the full 32-row block, so its speed is not that of a block trained
-at eight. The slot arms wait for the training exports.
+at eight.
+
+As served, the slot draft is 1.1–1.4 times plain decoding. Two independent losses add up:
+a round accepts 2.3–3.7 drafts where `orthrus-31` accepts 4.5–8.3, and a round costs
+59–88 ms against its 37. Both come from the serving path rather than from the trained
+weights. The proposer takes its drafts from the slot group of the token before the pending
+one, so every draft is predicted without the newest token, and the forward computes slot
+rows for every input token, 1,056 rows per round of which one group is used. The other
+three configurations have not been served.
 
 # Changelog
 
@@ -85,3 +111,4 @@ at eight. The slot arms wait for the training exports.
 - 2026-12-10: Baselines complete on all four tasks; an independent review of the
   serving commit returned APPROVE.
 - 2026-12-11: Dropped the eight-draft slot arms. An export computes all its slot rows at every step whatever the offered draft count, so each configuration is served only as its whole trained group, at thirty-one drafts.
+- 2026-12-11: Recorded the `distinct_causal` export at thirty-one drafts on all four tasks; an independent review of the commit that dropped the eight-draft slot method returned APPROVE.
