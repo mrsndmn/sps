@@ -129,7 +129,8 @@ class Draft(nn.Module):
         """Final hidden states of draft rows given their input embeddings.
 
         Row i of the block mask belongs to anchor i // horizons at horizon
-        i % horizons + 1 and sits at the position of the token it predicts.
+        i % horizons + 1 and sits at the position of the token before the
+        one it predicts, as a slot does.
         """
         batch, count = anchors.shape
         rows = count * self.horizons
