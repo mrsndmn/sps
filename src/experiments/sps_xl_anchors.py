@@ -15,6 +15,10 @@ CHECKPOINTS = {
 }
 DATA_BYTES = {"train": 51676277206, "val": 528653082}
 PHASES = (("probe", 8, 0.75), ("train", 300, 2.0))
+# The attention weights whose copies the draft trains: the fused query, key and
+# value projection of every block, or that projection and the output projection.
+# These models have no attention norms, so `qkvon` is the trainable set of Orthrus.
+TRAINABLE = ("qkv", "qkvon")
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,7 @@ class DraftProbe:
     phase: str
     steps: int
     timeout_hours: float
+    trainable: str = "qkv"
     nodes: int = 2
     gpus: int = 4
     horizons: int = 8
@@ -45,7 +50,8 @@ class DraftProbe:
 
     @property
     def name(self):
-        return self.arm
+        # The first cells keep their names; a cell with more trainable weights says so.
+        return self.arm if self.trainable == "qkv" else f"{self.trainable}-{self.arm}"
 
     @property
     def checkpoint(self):
@@ -57,12 +63,13 @@ class DraftProbe:
 
     @property
     def output(self):
-        return self.root / self.arm / self.phase
+        return self.root / self.name / self.phase
 
     @classmethod
     def experiment_configs(cls):
         return [
-            cls(arm, phase, steps, timeout)
+            cls(arm, phase, steps, timeout, trainable=trainable)
+            for trainable in TRAINABLE
             for arm in CHECKPOINTS
             for phase, steps, timeout in PHASES
         ]
@@ -70,4 +77,4 @@ class DraftProbe:
     @classmethod
     def launches(cls, family):
         for run in cls.experiment_configs():
-            yield Launch(run.arm, run.phase, cls.script, (run.arm, run.phase))
+            yield Launch(run.name, run.phase, cls.script, (run.name, run.phase))

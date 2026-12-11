@@ -110,6 +110,9 @@ class Draft(nn.Module):
     keys and values of the real rows come from the frozen weights.
     """
 
+    # The module lists beside `embeddings` whose weights train.
+    trained = ("copies",)
+
     def __init__(self, backbone, horizons, embedding):
         super().__init__()
         self.backbone = backbone
@@ -143,7 +146,9 @@ class Draft(nn.Module):
         mask = create_block_mask(
             rule, batch, None, rows, length + rows, device=str(hidden.device), _compile=True
         )
-        for block, copy, real in zip(self.blocks, self.copies, real_inputs, strict=True):
+        for index, (block, copy, real) in enumerate(
+            zip(self.blocks, self.copies, real_inputs, strict=True)
+        ):
             real = block.attention_norm(real)
             _, key, value = block.attn.c_attn(real).split(self.hidden, dim=2)
             key = self.heads_of(key)
@@ -162,12 +167,15 @@ class Draft(nn.Module):
                 block_mask=mask,
             )
             attended = attended.transpose(1, 2).reshape(batch, rows, self.hidden)
-            projected = block.attn.c_proj(attended.to(block.attn.c_proj.weight.dtype))
-            hidden = hidden + projected
+            hidden = hidden + self.project(index, block, attended)
             hidden = hidden + block.mlp(block.mlp_norm(hidden))
         return self.backbone.transformer.output_norm(hidden).reshape(
             batch, count, self.horizons, self.hidden
         )
+
+    def project(self, index, block, attended):
+        """The attention output of the draft rows, here through the frozen weights."""
+        return block.attn.c_proj(attended.to(block.attn.c_proj.weight.dtype))
 
     def forward(self, positions, anchors, starts, real_inputs):
         batch, count = anchors.shape
@@ -183,6 +191,29 @@ class Draft(nn.Module):
     def channel_last(split):
         dtype = torch.get_autocast_dtype(split.device.type)
         return split.transpose(1, 2).to(dtype)
+
+
+class TwinnedDraft(Draft):
+    """A draft that also trains a copy of the output projection of every block.
+
+    These models have no attention norms, so this is the trainable set of
+    Orthrus beside the horizon embeddings: the query, key and value projection
+    and the output projection.
+    """
+
+    trained = ("copies", "outputs")
+
+    def __init__(self, backbone, horizons, embedding):
+        super().__init__(backbone, horizons, embedding)
+        self.outputs = nn.ModuleList(
+            [nn.Linear(self.hidden, self.hidden, bias=False) for _ in self.blocks]
+        )
+        for output, block in zip(self.outputs, self.blocks, strict=True):
+            with torch.no_grad():
+                output.weight.copy_(block.attn.c_proj.weight)
+
+    def project(self, index, block, attended):
+        return self.outputs[index](attended.to(self.outputs[index].weight.dtype))
 
 
 @torch.no_grad()

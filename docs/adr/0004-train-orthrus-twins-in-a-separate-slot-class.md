@@ -36,3 +36,8 @@ Basis: the user's answers in the deep interview of 2026-12-11 and 2026-12-12
 https://github.com/chiennv2000/orthrus at commit `4dceab6`, and the 168 diffusion
 tensors of `chiennv/Orthrus-Qwen3-1.7B`. Our gap to it is recorded in
 `experiments/qwen-slot-orthrus.md`.
+
+The from-scratch drafter of the `sps-xl-anchors` family follows the same rule.
+`TwinnedDraft` adds a copy of the output projection of every block beside `Draft`;
+these models have no attention norms. The user asked for this ablation on
+2026-12-12.

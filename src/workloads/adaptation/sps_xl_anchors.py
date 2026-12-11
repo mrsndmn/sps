@@ -21,6 +21,7 @@ from workloads.adaptation.slot_anchors import (
 )
 from workloads.adaptation.sps_xl_draft import (
     Draft,
+    TwinnedDraft,
     document_starts,
     horizon_metrics,
     load_backbone,
@@ -80,6 +81,31 @@ def initial_embedding(backbone, run):
     if predicts_from_slots(backbone):
         return table[backbone.config.predict_token_id].repeat(run.horizons, 1)
     return table.mean(0).repeat(run.horizons, 1)
+
+
+def build_draft(backbone, run):
+    """The drafter of a cell: projection copies, plus output projection copies for `qkvon`."""
+    kind = {"qkv": Draft, "qkvon": TwinnedDraft}[run.trainable]
+    return kind(backbone, run.horizons, initial_embedding(backbone, run))
+
+
+def check_trainable(draft):
+    """Fail unless only the embeddings and the draft's projection copies train.
+
+    The backbone is not the draft's own parameters; `train` freezes it separately.
+    """
+    expected = {"embeddings"} | {
+        f"{name}.{index}.weight"
+        for name in draft.trained
+        for index in range(len(getattr(draft, name)))
+    }
+    own = {
+        n
+        for n, p in draft.named_parameters()
+        if p.requires_grad and not n.startswith("backbone.")
+    }
+    if own != expected:
+        raise RuntimeError("Unexpected trainable parameters")
 
 
 def fingerprint(backbone):
@@ -164,9 +190,13 @@ def save(path, draft, optimizer, step, run):
 
 def restore(path, draft, optimizer, run):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["run"] != identity(run):
-        raise RuntimeError("Resume provenance mismatch")
     names = dict(draft.named_parameters())
+    # The trainable set follows from the cell, so a difference means the cell was
+    # redefined after the checkpoint.
+    if state["run"] != identity(run) or set(state["trainable"]) != {
+        name for name, parameter in names.items() if parameter.requires_grad
+    }:
+        raise RuntimeError("Resume provenance mismatch")
     with torch.no_grad():
         for name, value in state["trainable"].items():
             names[name].copy_(value)
@@ -236,7 +266,7 @@ def train(run: DraftProbe, work):
     backbone = load_backbone(run.checkpoint, device)
     head = backbone.lm_head.weight
     eos = backbone.config.eos_token_id
-    draft = Draft(backbone, run.horizons, initial_embedding(backbone, run)).to(device)
+    draft = build_draft(backbone, run).to(device)
     probe = run.phase == "probe"
     report = pristine = None
     if rank == 0:
@@ -246,9 +276,10 @@ def train(run: DraftProbe, work):
         if not probe:
             pristine = fingerprint(backbone)
     dist.barrier()
+    check_trainable(draft)
+    if any(parameter.requires_grad for parameter in backbone.parameters()):
+        raise RuntimeError("The backbone must stay frozen")
     trainable = [parameter for parameter in draft.parameters() if parameter.requires_grad]
-    if len(trainable) != len(draft.copies) + 1 or any(parameter.requires_grad for parameter in backbone.parameters()):
-        raise RuntimeError("Unexpected trainable parameters")
     optimizer = torch.optim.AdamW(trainable, lr=run.lr, betas=tuple(run.betas), weight_decay=run.decay)
     scheduler = cosine_schedule(optimizer, round(run.steps * run.warmup), run.steps)
     start = 0

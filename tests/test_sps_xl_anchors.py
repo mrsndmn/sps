@@ -23,7 +23,6 @@ from workloads.adaptation import sps_xl_anchors as worker
 from workloads.adaptation.slot_anchors import block_kl, teacher_states
 from workloads.adaptation.sps_xl_draft import (
     COMPILE_PREFIX,
-    Draft,
     document_starts,
     draft_rule,
     horizon_metrics,
@@ -50,6 +49,8 @@ TARGETS = {
     "causal": ("modeling.models.full_attention_model", "Model", "ModelConfig"),
     "sps": ("modeling.models.sps", "SPSModel", "SPSConfig"),
 }
+# Cell names: an arm, or the `qkvon` trainable set on an arm.
+NAMES = sorted([*CHECKPOINTS, *(f"qkvon-{arm}" for arm in CHECKPOINTS)])
 
 
 def tiny(kind, seed=7):
@@ -168,41 +169,68 @@ def test_loader_rebuilds_the_model_without_the_compile_prefix(tmp_path):
 
 
 def test_trainable_checkpoint_round_trip(tmp_path):
-    backbone = tiny("causal")
+    backbone = tiny("causal").requires_grad_(False)
     run = DraftProbe("ar", "probe", 8, 0.75)
-    draft = Draft(backbone, 3, torch.zeros(3, DIM["hidden_size"]))
-    trainable = [parameter for parameter in draft.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=run.lr)
-    for parameter in trainable:
-        parameter.grad = torch.ones_like(parameter)
-    optimizer.step()
-    worker.save(tmp_path / "latest.pt", draft, optimizer, 7, run)
-    restored = Draft(backbone, 3, torch.zeros(3, DIM["hidden_size"]))
-    again = torch.optim.AdamW(
-        [parameter for parameter in restored.parameters() if parameter.requires_grad], lr=run.lr
-    )
-    assert worker.restore(tmp_path / "latest.pt", restored, again, run) == 7
-    for (name, parameter), (other, expected) in zip(
-        restored.state_dict().items(), draft.state_dict().items(), strict=True
-    ):
-        assert name == other and torch.equal(parameter, expected)
-    with pytest.raises(RuntimeError):
-        worker.restore(tmp_path / "latest.pt", restored, again, replace(run, seed=1))
+    paths = {}
+    for trainable in ("qkv", "qkvon"):
+        cell = replace(run, trainable=trainable)
+        draft = worker.build_draft(backbone, cell)
+        worker.check_trainable(draft)
+        trainable_names = [n for n, p in draft.named_parameters() if p.requires_grad]
+        # Only the twinned drafter owns output projection copies.
+        assert ("outputs.0.weight" in trainable_names) == (trainable == "qkvon")
+        optimizer = torch.optim.AdamW(
+            [parameter for parameter in draft.parameters() if parameter.requires_grad], lr=run.lr
+        )
+        for parameter in draft.parameters():
+            if parameter.requires_grad:
+                parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+        paths[trainable] = tmp_path / f"{trainable}.pt"
+        worker.save(paths[trainable], draft, optimizer, 7, cell)
+        restored = worker.build_draft(backbone, cell)
+        again = torch.optim.AdamW(
+            [parameter for parameter in restored.parameters() if parameter.requires_grad],
+            lr=run.lr,
+        )
+        assert worker.restore(paths[trainable], restored, again, cell) == 7
+        for (name, parameter), (other, expected) in zip(
+            restored.state_dict().items(), draft.state_dict().items(), strict=True
+        ):
+            assert name == other and torch.equal(parameter, expected)
+        with pytest.raises(RuntimeError):
+            worker.restore(paths[trainable], restored, again, replace(cell, seed=1))
+    # A checkpoint of one trainable set does not load into a drafter of the other.
+    plain = worker.build_draft(backbone, replace(run, trainable="qkv"))
+    twin = worker.build_draft(backbone, replace(run, trainable="qkvon"))
+    optimizers = [
+        torch.optim.AdamW(
+            [parameter for parameter in draft.parameters() if parameter.requires_grad]
+        )
+        for draft in (plain, twin)
+    ]
+    with pytest.raises(RuntimeError, match="provenance"):
+        worker.restore(paths["qkv"], twin, optimizers[1], replace(run, trainable="qkvon"))
+    with pytest.raises(RuntimeError, match="provenance"):
+        worker.restore(paths["qkvon"], plain, optimizers[0], run)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("kind", sorted(TARGETS))
-def test_a_standing_row_reproduces_the_model_and_training_spares_it(kind):
+@pytest.mark.parametrize("trainable", ["qkv", "qkvon"])
+def test_a_standing_row_reproduces_the_model_and_training_spares_it(kind, trainable):
     torch.manual_seed(11)
     device = torch.device("cuda")
     backbone = tiny(kind).requires_grad_(False).to(device)
-    run = DraftProbe(kind, "probe", 8, 0.75, horizons=3, anchors=16, context=64)
-    draft = Draft(backbone, run.horizons, worker.initial_embedding(backbone, run)).to(device)
+    run = DraftProbe(kind, "probe", 8, 0.75, trainable=trainable, horizons=3, anchors=16, context=64)
+    draft = worker.build_draft(backbone, run).to(device)
     report = worker.sanity(backbone, draft, rows(1)[0], run, device)
     assert report["top1_agreement"] == 1.0 and report["max_logprob_drift"] < 0.05
     frozen = {name: value.detach().clone() for name, value in backbone.state_dict().items()}
-    trainable = {name for name, value in draft.named_parameters() if value.requires_grad}
-    assert trainable == {"embeddings"} | {f"copies.{index}.weight" for index in range(DIM["n_layer"])}
+    trainable_names = {name for name, value in draft.named_parameters() if value.requires_grad}
+    assert trainable_names == {"embeddings"} | {
+        f"copies.{index}.weight" for index in range(DIM["n_layer"])
+    } | ({f"outputs.{index}.weight" for index in range(DIM["n_layer"])} if trainable == "qkvon" else set())
     tokens, anchors, starts, positions, teacher, valid, _ = worker.microbatch(
         rows(1), 0, run, device, DIM["eos_token_id"]
     )
@@ -215,12 +243,37 @@ def test_a_standing_row_reproduces_the_model_and_training_spares_it(kind):
     assert count == int(valid.sum()) > 0
     loss.backward()
     names = dict(draft.named_parameters())
-    assert all(names[name].grad is not None for name in trainable)
+    assert all(names[name].grad is not None for name in trainable_names)
     assert all(value.grad is None for value in backbone.parameters())
     score = worker.validate(backbone, draft, rows(2, 64, seed=9), replace(run, val_rows=2), device)
     assert score["pairs"] > 0 and [item["horizon"] for item in score["per_horizon"]] == [1, 2, 3]
     for name, value in backbone.state_dict().items():
         assert torch.equal(value, frozen[name]), name
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kind", sorted(TARGETS))
+def test_a_twinned_draft_starts_as_the_draft_and_moves_with_its_output_projections(kind):
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    backbone = tiny(kind).requires_grad_(False).to(device)
+    run = DraftProbe(kind, "probe", 8, 0.75, horizons=3, anchors=16, context=64)
+    plain = worker.build_draft(backbone, replace(run, trainable="qkv")).to(device)
+    twin = worker.build_draft(backbone, replace(run, trainable="qkvon")).to(device)
+    tokens, anchors, starts, positions, *_ = worker.microbatch(
+        rows(1), 0, run, device, DIM["eos_token_id"]
+    )
+    with torch.no_grad():
+        real, _ = teacher_pass(backbone, tokens)
+        expected = plain(positions, anchors, starts, real)
+        # Every output copy starts as the frozen projection, so nothing differs yet.
+        before = twin(positions, anchors, starts, real)
+        for output in twin.outputs:
+            output.weight.add_(1.0)
+        after = twin(positions, anchors, starts, real)
+    torch.testing.assert_close(before, expected, atol=1e-4, rtol=1e-4)
+    moved = (after - expected).abs().amax(dim=(0, 1, 3))
+    assert moved.shape == (run.horizons,) and moved.min() > 1e-3
 
 
 def test_corpus_keeps_whole_rows_and_checks_the_recorded_size(tmp_path, monkeypatch):
@@ -240,33 +293,39 @@ def test_corpus_keeps_whole_rows_and_checks_the_recorded_size(tmp_path, monkeypa
         worker.corpus(replace(run, data_bytes=(2 * len(stream) - 2, 2 * len(stream))), "train")
 
 
-def test_family_lists_both_arms_on_two_nodes():
+def test_family_lists_both_arms_and_both_trainable_sets_on_two_nodes():
     runs = family_runs("sps-xl-anchors")
-    assert sorted(runs) == sorted((arm, phase) for arm in CHECKPOINTS for phase, *_ in PHASES)
+    assert sorted(runs) == sorted((name, phase) for name in NAMES for phase, *_ in PHASES)
     assert all((REPO / run.script).is_file() for run in runs.values())
-    table = {(run.arm, run.phase): run for run in DraftProbe.experiment_configs()}
+    table = {(run.name, run.phase): run for run in DraftProbe.experiment_configs()}
     assert all((run.nodes, run.gpus, run.batch, run.group) == (2, 4, 64, 4) for run in table.values())
     assert all((run.horizons, run.anchors, run.interval) == (8, 128, 25) for run in table.values())
     assert (table["ar", "probe"].steps, table["ar", "train"].steps) == (8, 300)
     assert table["ar", "probe"].timeout_hours < table["ar", "train"].timeout_hours <= 2.0
     assert table["sps", "train"].checkpoint.name.startswith("ckpt_tokens_20000145408")
     assert table["ar", "train"].checkpoint.name.startswith("ckpt_tokens_30826954752")
+    # A `qkvon` cell mirrors its arm in everything but the trained projections.
+    for arm in CHECKPOINTS:
+        twin, plain = table[f"qkvon-{arm}", "train"], table[arm, "train"]
+        assert (twin.trainable, plain.trainable) == ("qkvon", "qkv")
+        assert replace(twin, trainable="qkv") == plain
+        assert twin.output == DraftProbe.root / f"qkvon-{arm}" / "train"
 
 
-@pytest.mark.parametrize("arm", sorted(CHECKPOINTS))
+@pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("phase", [phase for phase, *_ in PHASES])
-def test_native_preview_matches_the_named_launcher(arm, phase):
+def test_native_preview_matches_the_named_launcher(name, phase):
     native = preview(
-        "scripts/adaptation/sps_xl_anchors.py", arm, phase, "--dry",
+        "scripts/adaptation/sps_xl_anchors.py", name, phase, "--dry",
         env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
     )
     named = preview(
-        "scripts/run_train_jobs.py", "--experiment", f"sps-xl-anchors/{arm}", "--phase", phase, "--dry"
+        "scripts/run_train_jobs.py", "--experiment", f"sps-xl-anchors/{name}", "--phase", phase, "--dry"
     )
     assert native == named
     payload = native["payload"]
-    outputs = {(run.arm, run.phase): run.output for run in DraftProbe.experiment_configs()}
-    assert native["output_dir"] == str(outputs[arm, phase])
+    outputs = {(run.name, run.phase): run.output for run in DraftProbe.experiment_configs()}
+    assert native["output_dir"] == str(outputs[name, phase])
     # One MPI process per GPU on both nodes; the wrapper provides the rendezvous.
     assert payload["instance_type"] == "a100.2gpu"
     assert (payload["n_workers"], payload["processes_per_worker"]) == (2, 2)
@@ -275,16 +334,17 @@ def test_native_preview_matches_the_named_launcher(arm, phase):
     assert "torch.distributed.run" not in payload["script"]
     command = shlex.split(shlex.split(payload["script"])[-1])
     worker_args = command[command.index("scripts/adaptation/sps_xl_anchors.py") + 1 :]
-    assert worker_args == [arm, phase, "--worker", "train"]
+    assert worker_args == [name, phase, "--worker", "train"]
 
 
-def test_full_run_requires_the_probe_of_its_own_arm(tmp_path, monkeypatch):
+def test_full_run_requires_the_probe_of_its_own_cell(tmp_path, monkeypatch):
     from orchestration import mlspace_launch as jobs
 
     monkeypatch.setattr(DraftProbe, "root", tmp_path)
     monkeypatch.setenv("SPS_EXPERIMENT_SUITE", SUITE)
-    table = {(run.arm, run.phase): run for run in DraftProbe.experiment_configs()}
+    table = {(run.name, run.phase): run for run in DraftProbe.experiment_configs()}
     table["sps", "probe"].output.mkdir(parents=True)
+    (table["sps", "probe"].output / "probe.json").write_text("{}")
 
     class Submitted(Exception):
         pass
@@ -292,17 +352,19 @@ def test_full_run_requires_the_probe_of_its_own_arm(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "submission_lock", contextlib.nullcontext)
     monkeypatch.setattr(jobs.SubmissionBatch, "submit", lambda *a, **k: (_ for _ in ()).throw(Submitted))
 
-    def launch(arm, phase):
-        monkeypatch.setattr(sys, "argv", ["sps_xl_anchors.py", arm, phase])
+    def launch(name, phase):
+        monkeypatch.setattr(sys, "argv", ["sps_xl_anchors.py", name, phase])
         with pytest.raises((RuntimeError, Submitted)) as caught:
             runpy.run_path(str(REPO / "scripts/adaptation/sps_xl_anchors.py"), run_name="__main__")
         return caught.value
 
-    assert "probe.json" in str(launch("sps", "train"))
-    (table["sps", "probe"].output / "probe.json").write_text("{}")
     assert isinstance(launch("sps", "train"), Submitted)
-    # The other arm's probe does not open the gate.
+    # Another arm, or the same arm with other trained projections, does not open the gate.
     assert "probe.json" in str(launch("ar", "train"))
+    assert "probe.json" in str(launch("qkvon-sps", "train"))
+    table["qkvon-sps", "probe"].output.mkdir(parents=True)
+    (table["qkvon-sps", "probe"].output / "probe.json").write_text("{}")
+    assert isinstance(launch("qkvon-sps", "train"), Submitted)
 
 
 def preview(*args, env=None):

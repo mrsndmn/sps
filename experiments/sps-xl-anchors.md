@@ -10,11 +10,19 @@ predict-token embedding, the causal arm from the mean token embedding. If the SP
 pretraining transfers, its arm reaches a lower held-out KL and a higher agreement
 at the same short budget.
 
+The ablation repeats both arms with the trainable set of Orthrus: a copy of the
+output projection of every block joins the query, key and value copies. These
+models have no attention norms, so nothing else can join. If the missing output
+projection held the deeper horizons back, the `qkvon` cells reach a lower held-out
+KL and a higher agreement at horizons 2 to 8 than the first cells, on the same rows
+and anchors.
+
 # Setup
 
 Training function: `workloads.adaptation.sps_xl_anchors.train`.
 
-Draft model: `workloads.adaptation.sps_xl_draft.Draft`.
+Draft model: `workloads.adaptation.sps_xl_draft.Draft`; `TwinnedDraft` for the
+`qkvon-ar` and `qkvon-sps` cells.
 
 # Results
 
@@ -84,3 +92,9 @@ pretrained solution while the others learn.
 - 2026-12-11: Anchors are never document ends, and a pair is scored only when its
   whole gap, the predicted token included, lies in the anchor's document.
 - 2026-12-11: Both probes passed and the 300-step runs of both arms were queued.
+- 2026-12-12: Added the `qkvon-ar` and `qkvon-sps` cells. Their drafter also trains
+  a copy of the output projection of every block, the trainable set of Orthrus for
+  a model without attention norms. Everything else is shared with the first cells,
+  and each cell's full run needs its own probe. The untrained drafters of the new
+  cells equal those of the first cells, because every copy starts at the frozen
+  weight.
