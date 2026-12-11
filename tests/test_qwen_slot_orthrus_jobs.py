@@ -362,8 +362,24 @@ def test_identity_follows_the_training_inputs_only():
     assert worker.identity(run) != worker.identity(replace(run, backend="sdpa"))
     assert worker.identity(run) != worker.identity(replace(run, data_sha=("a",) * 6))
     assert worker.identity(run) != worker.identity(replace(run, config="shared_bidirectional"))
-    # The trainable set of a cell is part of its identity.
     assert worker.identity(run) != worker.identity(replace(run, config="qkvon_shared_causal"))
+    # The checkpoints of the qkv cells, written before the twin cells, must keep
+    # resuming: the trainable set follows from the cell and stays out of the identity.
+    assert "trainable" not in worker.identity(run)
+
+
+def test_restore_refuses_a_checkpoint_of_another_trainable_set(tmp_path):
+    run, model = tiny_run(), tiny_model()
+    path = tmp_path / "latest.pt"
+    worker.save(path, model, step(model, run), 1, run)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    del state["trainable"]["embeddings"]
+    torch.save(state, path)
+    restored = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad], lr=run.lr, betas=(0.9, 0.95)
+    )
+    with pytest.raises(RuntimeError, match="provenance"):
+        worker.restore(path, model, restored, run)
 
 
 def test_twinned_checkpoint_round_trip_refuses_a_qkv_checkpoint(tmp_path):

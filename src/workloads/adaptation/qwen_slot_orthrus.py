@@ -188,7 +188,6 @@ def identity(run):
         context=run.context,
         source=run.source,
         backend=run.backend,
-        trainable=run.trainable,
         data=list(run.data_sha),
     )
 
@@ -215,9 +214,13 @@ def save(path, model, optimizer, step, run):
 def restore(path, model, optimizer, run):
     """Reload a slots-only checkpoint of the same run and return the next step."""
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["run"] != identity(run):
-        raise RuntimeError("Resume provenance mismatch")
     names = dict(model.named_parameters())
+    # The trainable set follows from the cell, so a difference means the cell was
+    # redefined after the checkpoint.
+    if state["run"] != identity(run) or set(state["trainable"]) != {
+        n for n, p in names.items() if p.requires_grad
+    }:
+        raise RuntimeError("Resume provenance mismatch")
     with torch.no_grad():
         for name, value in state["trainable"].items():
             names[name].copy_(value)

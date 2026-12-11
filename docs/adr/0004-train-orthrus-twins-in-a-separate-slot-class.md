@@ -27,8 +27,8 @@ norm weights per layer and declares its trainable set in the config. The serving
 class reads that key and sends the draft rows through the twins; an export that
 lacks a twin tensor fails to load. A `qkvon` cell is a superset of the Orthrus
 trainable set, so a gap to Orthrus that remains is not explained by the block
-input. The trainable count about doubles; a probe must confirm memory before a
-full run.
+input. The trainable count grows by half, from about 235M to 352M parameters on
+Qwen3-1.7B; a probe must confirm memory before a full run.
 
 Basis: the user's answers in the deep interview of 2026-12-11 and 2026-12-12
 (scope and block input). The Orthrus trainable set is `DIFF_PARAM_SUFFIXES` in
