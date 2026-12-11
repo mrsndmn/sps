@@ -24,6 +24,16 @@
 
 **Shared-backbone SPS-MTP** — An SPS model that uses the same backbone weights to propose tokens at multiple prediction horizons and to verify them with the first prediction slot. Ordinary decoding uses the same model with only the first slot.
 
+## Anchored slot drafting
+
+**Anchored group** — The slot rows that one anchor position drafts, one row per prediction horizon. The real rows come first in the forward, then the groups.
+
+**Diffusion twin** — A trainable copy of one frozen attention weight of a layer. Only the slot rows pass through it.
+
+**Routed module** — A module that sends the real rows through the frozen backbone weight and the slot rows through its diffusion twin.
+
+**Trainable set** — The parameters that receive gradients in one run. The cell name of the anchored slot family selects it: `qkv` trains the query, key and value twins, `qkvon` also the output projection and the query and key norms.
+
 ## Decoding controls and performance
 
 **AR Qwen control** — The original instruction-tuned autoregressive Qwen model that serves as the quality reference and verifies proposals in the EAGLE-3 control.
