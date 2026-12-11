@@ -8,6 +8,10 @@ the token it predicts and reads the cache, the anchor and, as trained, the
 earlier slots of its group or all of them. The first draft is therefore slot 1,
 conditioned on the anchor; the fused loop could only reuse slots 2..k+1 of the
 group before the pending token.
+
+A `qkvon` export also trained an output projection and a query and key norm per
+layer. Its slot rows go through those; the anchor row always keeps the frozen
+weights, as it does in training.
 """
 
 import torch
@@ -23,15 +27,33 @@ from vllm.v1.attention.ops.sps_prediction import (
 from workloads.serving.slot_route import bidirectional_slots
 
 
+class DraftNorm(nn.Module):
+    """Weighted RMS norm over one head, as the backbone's query and key norms."""
+
+    def __init__(self, head_dim, eps):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(head_dim))
+        self.eps = eps
+
+    def forward(self, x):
+        values = x.float()
+        scaled = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + self.eps)
+        return scaled.to(x.dtype) * self.weight
+
+
 class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if not vllm_config.model_config.enforce_eager or vllm_config.scheduler_config.max_num_seqs != 1:
             raise ValueError("The slot pass runs eagerly for one request")
         mode = self.config.slot_mode
+        trainable = getattr(self.config, "slot_trainable", "qkv")
         if mode not in {"q_sps", "qkv_sps"} or self.config.sps_horizons < 1:
             raise ValueError("Unsupported slot configuration")
+        if trainable not in {"qkv", "qkvon"} or (trainable == "qkvon" and mode != "qkv_sps"):
+            raise ValueError("Unsupported slot configuration")
         self.sps_horizons = self.config.sps_horizons
+        self.twinned = trainable == "qkvon"
         self.bidirectional = bidirectional_slots(self.config)
         validate_sps_context(
             vllm_config.model_config.max_model_len,
@@ -42,6 +64,8 @@ class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
             torch.empty(self.sps_horizons, self.config.hidden_size)
         )
         self.slot_weights = nn.ModuleList()
+        self.slot_o_proj = nn.ModuleList()
+        self.slot_norms = nn.ModuleList()
         for layer in self.model.layers:
             backend = layer.self_attn.attn
             if type(backend.impl).__name__ != "TritonAttentionImpl":
@@ -55,7 +79,30 @@ class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
             self.slot_weights.append(
                 nn.Linear(self.config.hidden_size, width, bias=False)
             )
+            if self.twinned:
+                self.slot_o_proj.append(
+                    nn.Linear(attention.q_size, self.config.hidden_size, bias=False)
+                )
+                self.slot_norms.append(
+                    nn.ModuleList(
+                        DraftNorm(attention.head_dim, self.config.rms_norm_eps)
+                        for _ in ("query", "key")
+                    )
+                )
         self.block_table = None
+
+    def load_weights(self, weights):
+        loaded = super().load_weights(weights)
+        # The generic loader leaves a parameter untouched when its tensor is
+        # missing, which would serve untrained twins.
+        trained = {"sps_prediction_embeddings"} | {
+            name
+            for name, _ in self.named_parameters()
+            if name.startswith(("slot_weights.", "slot_o_proj.", "slot_norms."))
+        }
+        if missing := trained - loaded:
+            raise ValueError(f"The export lacks the trained slot tensors {sorted(missing)[:4]}")
+        return loaded
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         metadata = get_forward_context().attn_metadata
@@ -84,7 +131,9 @@ class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
         x = torch.cat((real, predictions), 0)
         positions = position + torch.arange(rows, device=device)
         residual = None
-        for projection, layer in zip(self.slot_weights, self.model.layers, strict=True):
+        for index, (projection, layer) in enumerate(
+            zip(self.slot_weights, self.model.layers, strict=True)
+        ):
             if residual is None:
                 residual = x
                 normalized = layer.input_layernorm(x)
@@ -98,12 +147,19 @@ class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
             q, k, v = packed.split(
                 [attention.q_size, attention.kv_size, attention.kv_size], -1
             )
-            q = attention.q_norm(
-                q.reshape(-1, attention.num_heads, attention.head_dim)
-            ).reshape(q.shape)
-            k = attention.k_norm(
-                k.reshape(-1, attention.num_kv_heads, attention.head_dim)
-            ).reshape(k.shape)
+            if self.twinned:
+                norms = self.slot_norms[index]
+                q = self.norm_rows(q, attention.q_norm, norms[0], attention.num_heads)
+                k = self.norm_rows(
+                    k, attention.k_norm, norms[1], attention.num_kv_heads
+                )
+            else:
+                q = attention.q_norm(
+                    q.reshape(-1, attention.num_heads, attention.head_dim)
+                ).reshape(q.shape)
+                k = attention.k_norm(
+                    k.reshape(-1, attention.num_kv_heads, attention.head_dim)
+                ).reshape(k.shape)
             q, k = attention.rotary_emb(positions, q, k)
             q = q.reshape(rows, attention.num_heads, attention.head_dim)[None]
             k = k.reshape(rows, attention.num_kv_heads, attention.head_dim)[None]
@@ -124,12 +180,25 @@ class AnchoredSlotQwen3ForCausalLM(Qwen3ForCausalLM):
                 output = sps_prediction_attention(
                     q, k, v, cache, table, anchor, exclude_current=True
                 )
-            x, _ = attention.o_proj(output[0].reshape(rows, attention.q_size))
+            attended = output[0].reshape(rows, attention.q_size)
+            if self.twinned:
+                # Only the keys and values of the anchor row reach the slots, so
+                # its own hidden state takes the backbone's output projection.
+                x, _ = attention.o_proj(attended[:1])
+                x = torch.cat((x, self.slot_o_proj[index](attended[1:])))
+            else:
+                x, _ = attention.o_proj(attended)
             x, residual = layer.post_attention_layernorm(x, residual)
             x = layer.mlp(x)
         x, _ = self.model.norm(x, residual)
         # Slot j stands on position + j and predicts the token there.
         return self.compute_logits(x[1 : count + 1]).argmax(-1).tolist()
+
+    @staticmethod
+    def norm_rows(x, backbone, twin, heads):
+        """The anchor row through the backbone norm, the slot rows through the twin."""
+        rows = x.reshape(-1, heads, x.shape[-1] // heads)
+        return torch.cat((backbone(rows[:1]), twin(rows[1:]))).reshape(x.shape)
 
 
 class AnchoredSlotProposer:

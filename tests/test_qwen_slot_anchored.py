@@ -56,6 +56,30 @@ class Pass(nn.Module):
         return x if residual is None else (x, residual)
 
 
+class Add(nn.Module):
+    """A trained norm that adds its tag to every element; it records its input."""
+
+    def __init__(self, tag):
+        super().__init__()
+        self.tag, self.seen = tag, None
+
+    def forward(self, x):
+        self.seen = x.clone()
+        return x + self.tag
+
+
+class Cut(nn.Module):
+    """A frozen output projection: records its rows and returns HIDDEN of their channels."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = None
+
+    def forward(self, x):
+        self.seen = x.clone()
+        return x[:, :HIDDEN], None
+
+
 class Rotary(nn.Module):
     def __init__(self):
         super().__init__()
@@ -90,7 +114,7 @@ HEADS, KVHEADS, DIM, HIDDEN = 2, 1, 4, 5
 
 def config(
     mask="causal", *, horizons=4, mode="qkv_sps", eager=True, seqs=1, dtype="auto",
-    impl=TritonAttentionImpl, drafts=2,
+    impl=TritonAttentionImpl, drafts=2, trainable="qkv",
 ):
     def attention():
         return SimpleNamespace(
@@ -126,8 +150,10 @@ def config(
                 slot_mode=mode,
                 sps_horizons=horizons,
                 slot_mask=mask,
+                slot_trainable=trainable,
                 hidden_size=HIDDEN,
                 max_position_embeddings=4096,
+                rms_norm_eps=1e-6,
             ),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=seqs),
@@ -213,6 +239,10 @@ def build(serving, vllm_config):
         model.sps_prediction_embeddings.copy_(torch.arange(4)[:, None].expand(4, HIDDEN))
     for index, projection in enumerate(model.slot_weights):
         model.slot_weights[index] = Tagged(2.0, projection.out_features)
+        if model.twinned:
+            model.model.layers[index].self_attn.o_proj = Cut()
+            model.slot_o_proj[index] = Tagged(3.0, HIDDEN)
+            model.slot_norms[index] = nn.ModuleList([Add(10.0), Add(20.0)])
     model.block_table = torch.tensor([[3, 1, 2]])
     return model
 
@@ -279,10 +309,74 @@ def test_query_only_mode_keeps_frozen_keys_and_values_on_the_slots(serving):
     assert tag(call["k"], 1) == tag(call["v"], 1) == 1.0
 
 
+@pytest.mark.parametrize("mask,slots", [("causal", 3), ("bidirectional", 4)])
+def test_twinned_pass_sends_the_slot_rows_through_the_twins(serving, mask, slots):
+    # A causal group is cut at its last read slot; a bidirectional one keeps every slot.
+    model = build(serving, config(mask=mask, trainable="qkvon"))
+    # The hidden that leaves a slot row carries the tag of its twin output projection.
+    assert model.slot_drafts(9, 37, 3) == [3, 3, 3]
+    call = serving.calls[0]
+    # The anchor row keeps the frozen projection and norms, the slots the trained ones.
+    assert tag(call["q"], 0) == tag(call["k"], 0) == tag(call["v"], 0) == 1.0
+    for name, added in (("q", 10.0), ("k", 20.0), ("v", 0.0)):
+        assert {tag(call[name], row) for row in range(1, slots + 1)} == {2.0 + added}
+    assert model.slot_norms[0][0].seen.shape == (slots, HEADS, DIM)
+    assert model.slot_norms[0][1].seen.shape == (slots, KVHEADS, DIM)
+    # The attention output of the anchor row alone takes the frozen projection;
+    # under the bidirectional mask that row is the redone one-row call.
+    anchor = 100.0 if mask == "bidirectional" else 0.0
+    assert first_layer(model).o_proj.seen[:, 0].tolist() == [anchor]
+    assert model.slot_o_proj[0].seen[:, 0].tolist() == [
+        float(row) for row in range(1, slots + 1)
+    ]
+
+
+def test_only_a_qkvon_export_builds_twins(serving):
+    plain = build(serving, config())
+    assert not plain.twinned and len(plain.slot_o_proj) == len(plain.slot_norms) == 0
+    twin = build(serving, config(trainable="qkvon"))
+    assert twin.twinned
+    assert len(twin.slot_o_proj) == len(twin.slot_norms) == len(twin.model.layers)
+    fresh = serving.module.AnchoredSlotQwen3ForCausalLM(
+        vllm_config=config(trainable="qkvon")
+    )
+    assert [tuple(norm.weight.shape) for norm in fresh.slot_norms[0]] == [(DIM,), (DIM,)]
+
+
+def test_loading_refuses_an_export_without_the_trained_tensors(serving, monkeypatch):
+    # The generic loader reports what it loaded and leaves the rest untouched.
+    monkeypatch.setattr(
+        Target,
+        "load_weights",
+        lambda self, weights: {name for name, _ in weights},
+        raising=False,
+    )
+    model = serving.module.AnchoredSlotQwen3ForCausalLM(
+        vllm_config=config(trainable="qkvon")
+    )
+    layers = len(model.model.layers)
+    twins = {
+        *(f"slot_o_proj.{i}.weight" for i in range(layers)),
+        *(f"slot_norms.{i}.{j}.weight" for i in range(layers) for j in (0, 1)),
+    }
+    tensors = twins | {
+        *(f"slot_weights.{i}.weight" for i in range(layers)),
+        "sps_prediction_embeddings",
+    }
+    assert model.load_weights(iter([(name, torch.zeros(1)) for name in sorted(tensors)])) == tensors
+    with pytest.raises(ValueError, match="lacks the trained slot tensors"):
+        model.load_weights(iter([(name, torch.zeros(1)) for name in sorted(tensors)[1:]]))
+    # A qkv export lists no twins and loads into a qkv class.
+    plain = serving.module.AnchoredSlotQwen3ForCausalLM(vllm_config=config())
+    qkv = tensors - twins
+    assert plain.load_weights(iter([(name, torch.zeros(1)) for name in sorted(qkv)])) == qkv
+
+
 def test_constructor_refuses_what_the_pass_cannot_read(serving):
     for broken in (
         dict(eager=False), dict(seqs=2), dict(mode="dense"), dict(dtype="fp8"),
-        dict(impl=OtherAttentionImpl),
+        dict(impl=OtherAttentionImpl), dict(trainable="dense"),
+        dict(trainable="qkvon", mode="q_sps"),
     ):
         with pytest.raises(ValueError):
             serving.module.AnchoredSlotQwen3ForCausalLM(vllm_config=config(**broken))
