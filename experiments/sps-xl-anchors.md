@@ -18,8 +18,12 @@ Draft model: `workloads.adaptation.sps_xl_draft.Draft`.
 
 # Results
 
-Not run yet. The probe of each arm is queued on two nodes of two GPUs; the training
-phase of an arm opens once its own probe has passed.
+Both probes passed on two nodes of two GPUs, four ranks in total. The stand-in check
+agreed with each model's own prediction at every anchor, with a largest log-prob drift of
+0.056 for the causal arm and 0.054 for the SPS arm. A step took 11.5 s in the causal arm
+and 12.7 s in the SPS arm, each row gave 1,020 valid anchor-horizon pairs, and peak memory
+was 38.7 and 41.1 GiB per GPU. The 300-step runs are queued, one per arm, and project to
+about 65–70 minutes each.
 
 # Conclusions
 
@@ -39,3 +43,4 @@ To be written after the runs.
   key; a slot row keeps a key of its own.
 - 2026-12-11: Anchors are never document ends, and a pair is scored only when its
   whole gap, the predicted token included, lies in the anchor's document.
+- 2026-12-11: Both probes passed and the 300-step runs of both arms were queued.
