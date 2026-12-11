@@ -57,6 +57,20 @@ and 0.515 at horizons 1–4, 0.305 at 8, 0.166 at 16 and 0.096 at 32, so a round
 tokens from eight drafts and no more from thirty-two. The other three configurations are
 still running or queued.
 
+Tokens per verify round above counts the first draft as slot 1 of a group anchored on the
+pending token. The fused serving loop cannot use that slot: it reuses slots 2..k+1 of the
+group before the pending token, so its first draft is a horizon-2 prediction. From the same
+agreements, that loop was to commit 2.08 tokens per round after 300 steps and 2.55 after two
+epochs, against 2.95 and 3.40 for the anchored loop. The anchored count is what the two-pass
+serving in `experiments/qwen3-instruct-spec-bench.md` realizes.
+
+Measured the same day in serving, on 31 test rows used as prompts with 256 greedy tokens each
+and eight drafts: the anchored loop accepts its first draft in 92.6% of 1,708 rounds, against
+94.1% here, and commits 3.68 tokens per round; the fused loop accepts in 55.2% and commits
+2.49. The fused number sits below its 2.55 estimate because every fused round starts from the
+token before one the verifier just overruled, and drafts agree far less from such contexts:
+the second horizon in 47% of those rounds against 67% after accepted drafts.
+
 # Conclusions
 
 The embedding parameterisation and the mask do not separate the configurations at the
@@ -104,3 +118,6 @@ MBPP in the serving path.
   takes a kernel flag that lets the slot rows of a group read one another, and the slot
   serving class passes it from the export's `slot_mask`.
 - 2026-12-11: Recorded the two-epoch run of `distinct_causal`.
+- 2026-12-11: The held-out and validation reports record `round_tokens` for both serving
+  loops, computed from the per-horizon agreements. The count reported before described only
+  the loop anchored on the pending token; the fused loop reads one horizon further.

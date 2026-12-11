@@ -112,3 +112,30 @@ three configurations have not been served.
   serving commit returned APPROVE.
 - 2026-12-11: Dropped the eight-draft slot arms. An export computes all its slot rows at every step whatever the offered draft count, so each configuration is served only as its whole trained group, at thirty-one drafts.
 - 2026-12-11: Recorded the `distinct_causal` export at thirty-one drafts on all four tasks; an independent review of the commit that dropped the eight-draft slot method returned APPROVE.
+- 2026-12-11: Added the anchored slot arms, `slot-anchored-<config>-8` and `-31` for the
+  causal configurations and `-31` for the bidirectional ones; the fused arms stay as the
+  control. The backbone verifies with its standard forward and one slot group, anchored on
+  the pending token, drafts in its own pass, so the first draft is slot 1 and reads the
+  anchor; a causal group is cut at its last read slot, a bidirectional one keeps every slot
+  and redoes its anchor row with a second kernel call. Local checks on the full
+  `distinct_causal` export before any launch, through the pinned runtime:
+  - The pass's kernel calls reproduce the training mask to 7e-7 in fp32, for both masks and
+    for the cut causal group; without the anchor's second call the bidirectional anchor row
+    is off by 0.11 to 2.46.
+  - Against the training-side anchored forward on the same weights, over 48 prompts and
+    horizons 1–8, the drafts agree on every one of the 252 pairs where the reference's top-two
+    margin is at least 0.5 nat. All nine disagreements lie at margins of at most 0.25 nat;
+    mean KL 0.002, largest 0.019.
+  - On 31 Nemotron test rows used as prompts (1,024 tokens, 256 greedy tokens each): with
+    eight drafts the first draft is accepted in 92.6% of 1,708 rounds against 94.1% in
+    training, with 3.68 tokens per round; the fused loop at eight drafts gives 55.2% and
+    2.49. With thirty-one drafts: 92.0% and 3.78. Unconditional agreement of the drafts with
+    the committed stream falls from 0.926 at the first horizon to 0.655, 0.490, 0.395 and
+    0.300 at the next four.
+  - Decode on the same rows, one A100: plain 44.3 tok/s, anchored 96.0 at eight drafts and
+    99.7 at thirty-one (2.2x plain), fused 22.4 at eight drafts. The fused pass reads the
+    cache once per slot row and query head, so its cost grows with the prompt length; at
+    these 1,024-token prompts it is slower than plain decoding.
+  - The greedy stream equals the plain stream on 13 of 31 prompts for either anchored arm
+    (10 for the fused arm at eight drafts); every first divergence is a near-tie of the plain
+    model, its top-two margin at most 0.25 nat in bf16.
