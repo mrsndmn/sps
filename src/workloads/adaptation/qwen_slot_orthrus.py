@@ -27,6 +27,7 @@ from workloads.adaptation.slot_anchors import (
     cosine_schedule,
     dense_logits,
     horizon_metrics,
+    round_tokens,
     sample_anchors,
     teacher_states,
 )
@@ -110,7 +111,13 @@ def sanity(model, input_ids, anchors):
 
 @torch.no_grad()
 def validate(model, rows, assistant, run, device):
-    """Per-horizon KL and greedy agreement with the teacher on fixed rows."""
+    """Per-horizon KL and greedy agreement with the teacher on fixed rows.
+
+    `round_tokens` is what a round commits under either serving loop: `anchored`
+    drafts read slots 1..k of the group anchored on the pending token;
+    `previous_group` reads slots 2..k+1 of the group before it, as the fused
+    loop serves them.
+    """
     sums = torch.zeros(run.horizons, 3, dtype=torch.float64, device=device)
     for index in range(len(rows)):
         row, anchors, teacher, valid = microbatch(rows, assistant, index, run, device)
@@ -127,21 +134,27 @@ def validate(model, rows, assistant, run, device):
     total = int(pairs.sum())
     if not total:
         raise ValueError("No valid anchor pairs in the scored rows")
+    per_horizon = [
+        dict(
+            horizon=horizon + 1,
+            pairs=int(count),
+            kl=float(k / count),
+            agreement=float(a / count),
+        )
+        for horizon, (k, a, count) in enumerate(
+            zip(kl.tolist(), agreement.tolist(), pairs.tolist(), strict=True)
+        )
+    ]
+    agreements = [entry["agreement"] for entry in per_horizon]
     return dict(
         kl=float(kl.sum() / total),
         agreement=float(agreement.sum() / total),
         pairs=total,
-        per_horizon=[
-            dict(
-                horizon=horizon + 1,
-                pairs=int(count),
-                kl=float(k / count),
-                agreement=float(a / count),
-            )
-            for horizon, (k, a, count) in enumerate(
-                zip(kl.tolist(), agreement.tolist(), pairs.tolist(), strict=True)
-            )
-        ],
+        per_horizon=per_horizon,
+        round_tokens={
+            loop: round_tokens(agreements, run.horizons - 1, first)
+            for loop, first in (("anchored", 1), ("previous_group", 2))
+        },
     )
 
 

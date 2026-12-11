@@ -258,6 +258,17 @@ def horizon_metrics(student, teacher, weight, valid, chunk):
     return sums
 
 
+def round_tokens(agreements, drafts, first):
+    """Tokens a verify round commits when the horizons agree independently: one
+    plus the running products of the agreements, the first draft read from
+    horizon `first`."""
+    total, product = 1.0, 1.0
+    for agreement in agreements[first - 1 : first - 1 + drafts]:
+        product *= agreement
+        total += product
+    return total
+
+
 def cosine_schedule(optimizer, warmup, total):
     def factor(step):
         if step < warmup:

@@ -301,3 +301,15 @@ def test_flex_attention_reproduces_the_dense_mask_on_cuda():
     torch.testing.assert_close(real, dense_real, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(wide, dense_wide, atol=1e-4, rtol=1e-4)
     assert not torch.equal(wide, slots)
+
+
+def test_round_tokens_count_both_serving_loops():
+    from workloads.adaptation.slot_anchors import round_tokens
+
+    agreements = [0.5, 0.5, 0.5, 0.25]
+    # Anchored on the pending token the drafts read horizons 1..3; the fused
+    # loop reads 2..4 of the group before it.
+    assert round_tokens(agreements, 3, 1) == pytest.approx(1 + 0.5 + 0.25 + 0.125)
+    assert round_tokens(agreements, 3, 2) == pytest.approx(1 + 0.5 + 0.25 + 0.0625)
+    assert round_tokens(agreements, 4, 1) == pytest.approx(1 + 0.5 + 0.25 + 0.125 + 0.03125)
+    assert round_tokens([0.0, 1.0], 2, 1) == 1.0
