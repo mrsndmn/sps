@@ -49,20 +49,27 @@ from 0.14 to 0.175; the curves flatten after step 200 under the short cosine sch
 0.006 of it at every horizon. KL against the teacher grows from 0.06 nats at horizon 1 to
 4.84 at horizon 32.
 
+The two-epoch run of `distinct_causal` on 4 instances of 4 GPUs finished at 10.4 s per
+step. On the same 32 held-out test rows it reaches KL 3.497 and agreement 0.248, against
+4.028 and 0.169 after 300 steps. Validation KL fell from 3.677 at step 1000 to 3.392 at the
+end and is flat over the last thousand steps. Agreement by horizon is 0.941, 0.727, 0.604
+and 0.515 at horizons 1–4, 0.305 at 8, 0.166 at 16 and 0.096 at 32, so a round yields 3.40
+tokens from eight drafts and no more from thirty-two. The other three configurations are
+still running or queued.
+
 # Conclusions
 
-The embedding parameterisation and the mask do not separate the configurations at this
-budget: held-out KL differs by 0.006 and agreement by 0.001. The per-horizon embedding with
-the causal mask, the original design, stays the default.
+The embedding parameterisation and the mask do not separate the configurations at the
+short budget: held-out KL differs by 0.006 and agreement by 0.001. The per-horizon
+embedding with the causal mask, the original design, stays the default.
 
-Greedy drafts already match the teacher at the first position in 94% of cases, but
-acceptance falls to a third by the fourth draft and to 7% at the thirty-second, so four
-drafts capture the accepted length available now and deeper horizons need more training.
-The 2.9 tokens per verify round is an in-domain held-out estimate on corpus rows, not a
-task-level speedup, and it is far from the 8.4 tokens per round Orthrus reports for its
-1.7B model after the full budget. Next: run the full budget on the selected configuration,
-then measure tokens per forward pass on GSM8K, MATH-500, HumanEval and MBPP in the serving
-path.
+Greedy drafts already match the teacher at the first position in 94% of cases. The full
+budget moves the held-out yield from 2.95 to 3.40 tokens per verify round: the third and
+fourth drafts become worth drafting while rows beyond the eighth barely move. Both numbers
+are in-domain held-out estimates on corpus rows, not task-level speedups, and they stay
+well short of the 8.4 tokens per round Orthrus reports for its 1.7B model on other prompts.
+The comparison that counts is tokens per forward pass on GSM8K, MATH-500, HumanEval and
+MBPP in the serving path.
 
 # Changelog
 
@@ -96,3 +103,4 @@ path.
 - 2026-12-10: Added serving support for the bidirectional exports. The pinned vLLM runtime
   takes a kernel flag that lets the slot rows of a group read one another, and the slot
   serving class passes it from the export's `slot_mask`.
+- 2026-12-11: Recorded the two-epoch run of `distinct_causal`.
