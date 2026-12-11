@@ -293,15 +293,16 @@ def test_corpus_keeps_whole_rows_and_checks_the_recorded_size(tmp_path, monkeypa
         worker.corpus(replace(run, data_bytes=(2 * len(stream) - 2, 2 * len(stream))), "train")
 
 
-def test_family_lists_both_arms_and_both_trainable_sets_on_two_nodes():
+def test_family_lists_both_arms_and_both_trainable_sets_on_two_gpus():
     runs = family_runs("sps-xl-anchors")
     assert sorted(runs) == sorted((name, phase) for name in NAMES for phase, *_ in PHASES)
     assert all((REPO / run.script).is_file() for run in runs.values())
     table = {(run.name, run.phase): run for run in DraftProbe.experiment_configs()}
-    assert all((run.nodes, run.gpus, run.batch, run.group) == (2, 4, 64, 4) for run in table.values())
+    # One instance of two GPUs, so a rank takes half of each step's batch.
+    assert all((run.nodes, run.gpus, run.batch, run.group) == (1, 2, 64, 4) for run in table.values())
     assert all((run.horizons, run.anchors, run.interval) == (8, 128, 25) for run in table.values())
     assert (table["ar", "probe"].steps, table["ar", "train"].steps) == (8, 300)
-    assert table["ar", "probe"].timeout_hours < table["ar", "train"].timeout_hours <= 2.0
+    assert table["ar", "probe"].timeout_hours < table["ar", "train"].timeout_hours <= 4.0
     assert table["sps", "train"].checkpoint.name.startswith("ckpt_tokens_20000145408")
     assert table["ar", "train"].checkpoint.name.startswith("ckpt_tokens_30826954752")
     # A `qkvon` cell mirrors its arm in everything but the trained projections.
@@ -326,13 +327,12 @@ def test_native_preview_matches_the_named_launcher(name, phase):
     payload = native["payload"]
     outputs = {(run.name, run.phase): run.output for run in DraftProbe.experiment_configs()}
     assert native["output_dir"] == str(outputs[name, phase])
-    # One MPI process per GPU on both nodes; the wrapper provides the rendezvous.
+    # One instance of two GPUs: torchrun starts one process per GPU on it.
     assert payload["instance_type"] == "a100.2gpu"
-    assert (payload["n_workers"], payload["processes_per_worker"]) == (2, 2)
-    assert payload["env_variables"]["SPS_MPI_NODES"] == "2"
-    assert payload["env_variables"]["SPS_MPI_GPUS_PER_NODE"] == "2"
-    assert "torch.distributed.run" not in payload["script"]
+    assert (payload["n_workers"], payload["processes_per_worker"]) == (1, 1)
+    assert "SPS_MPI_NODES" not in payload["env_variables"]
     command = shlex.split(shlex.split(payload["script"])[-1])
+    assert command[1:5] == ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"]
     worker_args = command[command.index("scripts/adaptation/sps_xl_anchors.py") + 1 :]
     assert worker_args == [name, phase, "--worker", "train"]
 

@@ -98,3 +98,7 @@ pretrained solution while the others learn.
   and each cell's full run needs its own probe. The untrained drafters of the new
   cells equal those of the first cells, because every copy starts at the frozen
   weight.
+- 2026-12-12: The family runs on one instance of two GPUs, because four are not
+  available in the cluster. A rank now takes half of each step's batch instead of a
+  quarter; the data order, the anchors and the loss are unchanged, and a step takes
+  about twice the time.

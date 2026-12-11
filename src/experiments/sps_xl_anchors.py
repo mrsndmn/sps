@@ -14,7 +14,9 @@ CHECKPOINTS = {
     / "paper-sps-scale-reproduction/out/repro_xl-4x4_sps_w0_20b/ckpt_tokens_20000145408_final.pt",
 }
 DATA_BYTES = {"train": 51676277206, "val": 528653082}
-PHASES = (("probe", 8, 0.75), ("train", 300, 2.0))
+# Two ranks share each step, so a rank takes twice the rows of the first runs on
+# four ranks and the full run needs twice their time.
+PHASES = (("probe", 8, 0.75), ("train", 300, 4.0))
 # The attention weights whose copies the draft trains: the fused query, key and
 # value projection of every block, or that projection and the output projection.
 # These models have no attention norms, so `qkvon` is the trainable set of Orthrus.
@@ -28,8 +30,9 @@ class DraftProbe:
     steps: int
     timeout_hours: float
     trainable: str = "qkv"
-    nodes: int = 2
-    gpus: int = 4
+    # One instance of two GPUs: four are not available in the cluster.
+    nodes: int = 1
+    gpus: int = 2
     horizons: int = 8
     anchors: int = 128
     batch: int = 64
