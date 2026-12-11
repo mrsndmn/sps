@@ -124,3 +124,8 @@ MBPP in the serving path.
   the loop anchored on the pending token; the fused loop reads one horizon further.
 - 2026-12-11: Retired the fused serving loop. The exports are served speculatively only by
   the anchored pass, and the single-horizon serving class refuses a speculative config.
+- 2026-12-12: Added `TwinnedSlots` and the four `qkvon_` cells. Beside the horizon
+  embeddings they train the set Orthrus does: a copy of the output projection and of the
+  query and key norms joins the q, k, v copies of each layer. The block input, loss and
+  schedule stay those of the family and the exports are served by the anchored pass. The
+  decision is recorded in `docs/adr/0004`. No run launched.

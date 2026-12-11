@@ -320,7 +320,7 @@ def test_family_lists_data_and_every_arm_per_task():
             anchored.setdefault(arm.export, []).append(arm.drafts)
     assert anchored == {
         config: [8, 31] if mask == "causal" else [31]
-        for config, (_, mask) in qwen_slot_orthrus.CONFIGURATIONS.items()
+        for config, (_, mask, _) in qwen_slot_orthrus.CONFIGURATIONS.items()
     }
 
 

@@ -96,10 +96,12 @@ def export(model, run, folder, *, embeddings=None, sps_horizons=1):
         if not target.exists():
             target.symlink_to(source.resolve())
     config = json.loads((run.snapshot / "config.json").read_text())
+    trainable = getattr(run, "trainable", "qkv")
     config.update(
         architectures=["SlotQwen3ForCausalLM"],
         slot_mode=run.mode,
         sps_horizons=sps_horizons,
+        slot_trainable=trainable,
     )
     write_json(folder / "config.json", config)
     if embeddings is None:
@@ -111,6 +113,15 @@ def export(model, run, folder, *, embeddings=None, sps_horizons=1):
             getattr(layer.self_attn, name).slot.weight.detach().cpu() for name in names
         ]
         tensors[f"slot_weights.{index}.weight"] = torch.cat(weights).bfloat16()
+        if trainable == "qkvon":
+            attention = layer.self_attn
+            tensors[f"slot_o_proj.{index}.weight"] = (
+                attention.o_proj.slot.weight.detach().cpu().bfloat16()
+            )
+            for position, name in enumerate(("q_norm", "k_norm")):
+                tensors[f"slot_norms.{index}.{position}.weight"] = (
+                    getattr(attention, name).slot.weight.detach().cpu().bfloat16()
+                )
     save_file(tensors, str(folder / "slot.safetensors"))
     index = folder / "model.safetensors.index.json"
     if index.exists():

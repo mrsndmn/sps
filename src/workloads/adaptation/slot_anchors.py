@@ -19,10 +19,13 @@ from workloads.serving.vllm_sps_model import QwenSPSMTP
 EMBEDDINGS = ("distinct", "shared")
 MASKS = ("causal", "bidirectional")
 PROJECTIONS = ("q_proj", "k_proj", "v_proj")
+# The trainable set of Orthrus: the projections above, the output projection and
+# the two attention norms.
+TWINNED = PROJECTIONS + ("o_proj", "q_norm", "k_norm")
 
 
 class AnchoredProjection(nn.Module):
-    """Frozen projection for the leading real rows, trainable copy for the slot rows."""
+    """Frozen module for the leading real rows, trainable copy for the slot rows."""
 
     def __init__(self, original):
         super().__init__()
@@ -41,15 +44,23 @@ class AnchoredProjection(nn.Module):
         return output
 
 
-def attach_anchored_projections(sps):
+def attach_anchored_projections(sps, kinds=PROJECTIONS):
     if sps.config.model_type != "qwen3" or not sps.sps:
         raise ValueError("Expected a Qwen3 SPS model")
     sps.set_stage(True)
     for layer in sps.backbone.model.layers:
-        for name in PROJECTIONS:
+        for name in kinds:
             setattr(
                 layer.self_attn, name, AnchoredProjection(getattr(layer.self_attn, name))
             )
+
+
+def set_real_count(model, count):
+    """Send the first `count` rows of every layer through the frozen weights."""
+    for layer in model.backbone.model.layers:
+        for module in layer.self_attn.children():
+            if isinstance(module, AnchoredProjection):
+                module.real_count = count
 
 
 def row_rule(anchors, length, horizons, bidirectional):
@@ -84,6 +95,9 @@ def dense_mask(anchors, length, horizons, bidirectional):
 
 
 class AnchoredSlots(nn.Module):
+    # The attention modules whose slot copy trains.
+    kinds = PROJECTIONS
+
     def __init__(self, sps, horizons, embeddings, mask, *, backend="sdpa"):
         super().__init__()
         if not sps.sps or sps.config.model_type != "qwen3" or horizons < 1:
@@ -149,6 +163,19 @@ class AnchoredSlots(nn.Module):
         ).last_hidden_state
         slots = hidden[:, length:].reshape(batch, anchors.shape[1], horizons, hidden.shape[-1])
         return hidden[:, :length], slots
+
+
+class TwinnedSlots(AnchoredSlots):
+    """Anchored slots that also train an output projection and two norms per layer."""
+
+    kinds = TWINNED
+
+    def forward(self, input_ids, anchors):
+        length = input_ids.shape[1]
+        for layer in self.backbone.model.layers:
+            for name in TWINNED[len(PROJECTIONS) :]:
+                getattr(layer.self_attn, name).real_count = length
+        return super().forward(input_ids, anchors)
 
 
 @contextmanager

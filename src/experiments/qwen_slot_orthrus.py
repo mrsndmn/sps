@@ -6,11 +6,18 @@ from typing import ClassVar
 from experiments.environment import COMMON_ROOT, HF_HOME
 from experiments.launch import Launch
 
+# Cell name: horizon embeddings, attention mask, trainable attention modules. The
+# `qkvon` cells add the trainable set of Orthrus to the embeddings: the output
+# projection and the query and key norms of each layer.
 CONFIGURATIONS = {
-    "distinct_causal": ("distinct", "causal"),
-    "shared_causal": ("shared", "causal"),
-    "shared_bidirectional": ("shared", "bidirectional"),
-    "distinct_bidirectional": ("distinct", "bidirectional"),
+    "distinct_causal": ("distinct", "causal", "qkv"),
+    "shared_causal": ("shared", "causal", "qkv"),
+    "shared_bidirectional": ("shared", "bidirectional", "qkv"),
+    "distinct_bidirectional": ("distinct", "bidirectional", "qkv"),
+    "qkvon_distinct_causal": ("distinct", "causal", "qkvon"),
+    "qkvon_shared_causal": ("shared", "causal", "qkvon"),
+    "qkvon_shared_bidirectional": ("shared", "bidirectional", "qkvon"),
+    "qkvon_distinct_bidirectional": ("distinct", "bidirectional", "qkvon"),
 }
 SOURCE = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 DATASET = "nvidia/Nemotron-Post-Training-Dataset-v2"
@@ -152,6 +159,10 @@ class SlotOrthrusRun:
     @property
     def mask(self):
         return CONFIGURATIONS[self.config][1]
+
+    @property
+    def trainable(self):
+        return CONFIGURATIONS[self.config][2]
 
     @property
     def snapshot(self):

@@ -7,13 +7,17 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from modeling.models.sps.pretrained import PretrainedSPS
+from workloads.adaptation.qwen_slot_orthrus import check_trainable
 from workloads.adaptation.slot_anchors import (
+    TWINNED,
     AnchoredSlots,
+    TwinnedSlots,
     attach_anchored_projections,
     block_kl,
     block_targets,
     cosine_schedule,
     dense_logits,
+    dense_mask,
     horizon_metrics,
     row_rule,
     sample_anchors,
@@ -313,3 +317,194 @@ def test_round_tokens_count_both_serving_loops():
     assert round_tokens(agreements, 3, 2) == pytest.approx(1 + 0.5 + 0.25 + 0.0625)
     assert round_tokens(agreements, 4, 1) == pytest.approx(1 + 0.5 + 0.25 + 0.125 + 0.03125)
     assert round_tokens([0.0, 1.0], 2, 1) == 1.0
+
+
+def twin_weights(model):
+    return {
+        f"backbone.model.layers.{layer}.self_attn.{name}.slot.weight"
+        for layer in range(len(model.backbone.model.layers))
+        for name in TWINNED
+    }
+
+
+def shake(model):
+    """Random embeddings and twins, so that no twin equals its frozen weight."""
+    with torch.no_grad():
+        model.embeddings.normal_()
+        for name, parameter in model.named_parameters():
+            if ".slot." in name:
+                parameter.normal_(std=0.2)
+    return model
+
+
+@pytest.mark.parametrize("embeddings", ["distinct", "shared"])
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_twinned_slots_start_as_the_qkv_model(embeddings, mask):
+    # Every twin is a copy of its frozen weight, so nothing changes until training.
+    first, second = backbone(), backbone()
+    attach_anchored_projections(first)
+    attach_anchored_projections(second, TWINNED)
+    plain = AnchoredSlots(first, 4, embeddings, mask).eval()
+    twin = TwinnedSlots(second, 4, embeddings, mask).eval()
+    ids = torch.randint(1, 31, (2, 16))
+    anchors = torch.stack([torch.arange(12), torch.arange(12).flip(0)])
+    with torch.no_grad():
+        real, slots = plain(ids, anchors)
+        twin_real, twin_slots = twin(ids, anchors)
+    torch.testing.assert_close(twin_real, real, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(twin_slots, slots, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_twinned_slots_train_the_orthrus_set_and_keep_the_real_path(mask):
+    sps = backbone()
+    ids = torch.randint(1, 31, (1, 14))
+    with torch.no_grad():
+        reference = sps.backbone(ids, use_cache=False).logits
+    attach_anchored_projections(sps, TWINNED)
+    model = TwinnedSlots(sps, 3, "distinct", mask).eval()
+    check_trainable(model)
+    names = dict(model.named_parameters())
+    trainable = {n for n, p in names.items() if p.requires_grad}
+    assert trainable == {"embeddings"} | twin_weights(model)
+    frozen = {n: p.detach().clone() for n, p in names.items() if n not in trainable}
+    anchors = torch.tensor([[2, 5, 9]])
+    real, slots = model(ids, anchors)
+    teacher, valid = block_targets(ids, torch.ones_like(ids), anchors, 3)
+    loss, _ = block_kl(
+        slots, teacher_states(real, teacher), model.backbone.lm_head.weight, valid, 8
+    )
+    loss.backward()
+    assert all(
+        names[n].grad is not None and names[n].grad.abs().sum() > 0 for n in trainable
+    )
+    assert all(p.grad is None for n, p in names.items() if n in frozen)
+    torch.optim.AdamW([p for p in names.values() if p.requires_grad], lr=1e-3).step()
+    for name, value in frozen.items():
+        assert torch.equal(names[name].detach(), value), name
+    with torch.no_grad():
+        real, _ = model(ids, anchors)
+    torch.testing.assert_close(model.backbone.lm_head(real), reference, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_each_twin_moves_the_slot_rows_and_never_the_real_rows(mask):
+    ids = torch.randint(1, 31, (1, 14))
+    anchors = torch.tensor([[2, 5, 9]])
+    with torch.no_grad():
+        reference = backbone().backbone(ids, use_cache=False).logits
+    for kind in TWINNED:
+        sps = backbone()
+        attach_anchored_projections(sps, TWINNED)
+        model = TwinnedSlots(sps, 3, "distinct", mask).eval()
+        with torch.no_grad():
+            before = model.backbone.lm_head(model(ids, anchors)[1])
+            for layer in model.backbone.model.layers:
+                getattr(layer.self_attn, kind).slot.weight.add_(1.0)
+            real, slots = model(ids, anchors)
+            real, slots = model.backbone.lm_head(real), model.backbone.lm_head(slots)
+        torch.testing.assert_close(real, reference, atol=1e-5, rtol=1e-5)
+        moved = (slots - before).abs().amax(dim=(0, 1, 3))
+        assert moved.min() > 1e-4, kind
+
+
+def row_reference(model, ids, anchors):
+    """The twinned forward with one dense mask and the weights chosen row by row."""
+    from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, repeat_kv
+
+    backbone = model.backbone
+    batch, length = ids.shape
+    horizons, count = model.horizons, anchors.shape[1]
+    real = backbone.get_input_embeddings()(ids)
+    table = model.embeddings.expand(horizons, -1) if model.shared else model.embeddings
+    slots = table[None, None].expand(batch, count, horizons, -1)
+    states = torch.cat((real, slots.reshape(batch, -1, real.shape[-1])), 1)
+    positions = torch.cat(
+        (
+            torch.arange(length)[None].expand(batch, -1),
+            (anchors[:, :, None] + torch.arange(1, horizons + 1)).reshape(batch, -1),
+        ),
+        1,
+    )
+    allowed = dense_mask(anchors, length, horizons, model.bidirectional)
+    additive = torch.zeros(allowed.shape).masked_fill(~allowed, torch.finfo(states.dtype).min)
+    heads = model.config.num_attention_heads
+    groups = model.config.num_key_value_heads
+
+    def route(module, x):
+        return torch.cat((module.real(x[:, :length]), module.slot(x[:, length:])), 1)
+
+    hidden = states
+    cos, sin = backbone.model.rotary_emb(hidden, positions)
+    for layer in backbone.model.layers:
+        attention = layer.self_attn
+        dim = attention.head_dim
+        normed = layer.input_layernorm(hidden)
+        shape, kv_shape = (batch, -1, heads, dim), (batch, -1, groups, dim)
+        query = route(attention.q_norm, route(attention.q_proj, normed).view(shape))
+        key = route(attention.k_norm, route(attention.k_proj, normed).view(kv_shape))
+        value = route(attention.v_proj, normed).view(kv_shape)
+        query, key, value = (x.transpose(1, 2) for x in (query, key, value))
+        query, key = apply_rotary_pos_emb(query, key, cos, sin)
+        key, value = (repeat_kv(x, heads // groups) for x in (key, value))
+        scores = query @ key.transpose(-1, -2) * attention.scaling + additive
+        attended = (scores.softmax(-1) @ value).transpose(1, 2).reshape(batch, -1, heads * dim)
+        hidden = hidden + route(attention.o_proj, attended)
+        hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+    hidden = backbone.model.norm(hidden)
+    return hidden[:, :length], hidden[:, length:].reshape(
+        batch, count, horizons, hidden.shape[-1]
+    )
+
+
+@pytest.mark.parametrize("embeddings", ["distinct", "shared"])
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_twinned_slots_match_a_row_by_row_reference(embeddings, mask):
+    sps = backbone()
+    attach_anchored_projections(sps, TWINNED)
+    model = shake(TwinnedSlots(sps, 4, embeddings, mask).eval())
+    ids = torch.randint(1, 31, (2, 16))
+    anchors = torch.stack(
+        [torch.arange(12), torch.tensor([1, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15])]
+    )
+    with torch.no_grad():
+        real, slots = model(ids, anchors)
+        expected_real, expected_slots = row_reference(model, ids, anchors)
+    torch.testing.assert_close(real, expected_real, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(slots, expected_slots, atol=1e-4, rtol=1e-4)
+
+
+def test_check_trainable_refuses_any_other_trainable_set():
+    _, plain = tiny(horizons=3)
+    check_trainable(plain)
+    sps = backbone()
+    attach_anchored_projections(sps, TWINNED)
+    model = TwinnedSlots(sps, 3, "shared", "bidirectional").eval()
+    check_trainable(model)
+    names = dict(model.named_parameters())
+    names["backbone.model.layers.0.self_attn.q_proj.real.weight"].requires_grad_(True)
+    with pytest.raises(RuntimeError, match="Unexpected trainable"):
+        check_trainable(model)
+    names["backbone.model.layers.0.self_attn.q_proj.real.weight"].requires_grad_(False)
+    names["backbone.model.layers.1.self_attn.o_proj.slot.weight"].requires_grad_(False)
+    with pytest.raises(RuntimeError, match="Unexpected trainable"):
+        check_trainable(model)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mask", ["causal", "bidirectional"])
+def test_twinned_flex_attention_matches_sdpa_on_cuda(mask):
+    # FlexAttention needs a head dimension of at least 16.
+    sps = backbone(head_dim=16)
+    attach_anchored_projections(sps, TWINNED)
+    model = shake(
+        TwinnedSlots(sps, 4, "distinct", mask, backend="flex_attention").cuda().eval()
+    )
+    with torch.no_grad():
+        ids = torch.randint(1, 31, (2, 24)).cuda()
+        anchors = torch.stack([torch.arange(20), torch.arange(20).flip(0)]).cuda()
+        wide_real, wide = model(ids, anchors)
+        model.set_backend("sdpa")
+        real, slots = model(ids, anchors)
+    torch.testing.assert_close(wide_real, real, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(wide, slots, atol=1e-4, rtol=1e-4)

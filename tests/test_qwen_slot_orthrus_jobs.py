@@ -31,7 +31,10 @@ from workloads.adaptation import nemotron_corpus as corpus
 from workloads.adaptation import qwen_slot_orthrus as worker
 from workloads.adaptation.qwen_slot import export
 from workloads.adaptation.slot_anchors import (
+    PROJECTIONS,
+    TWINNED,
     AnchoredSlots,
+    TwinnedSlots,
     attach_anchored_projections,
     block_kl,
     block_targets,
@@ -241,7 +244,7 @@ def tiny_run(**changes):
     )
 
 
-def tiny_model(horizons=3, seed=7):
+def tiny_model(horizons=3, seed=7, trainable="qkv"):
     torch.manual_seed(seed)
     cfg = Qwen3Config(
         vocab_size=31,
@@ -257,8 +260,9 @@ def tiny_model(horizons=3, seed=7):
     )
     cfg._attn_implementation = "sdpa"
     sps = PretrainedSPS(Qwen3ForCausalLM(cfg)).eval()
-    attach_anchored_projections(sps)
-    return AnchoredSlots(sps, horizons, "distinct", "causal").eval()
+    attach_anchored_projections(sps, TWINNED if trainable == "qkvon" else PROJECTIONS)
+    slots = TwinnedSlots if trainable == "qkvon" else AnchoredSlots
+    return slots(sps, horizons, "distinct", "causal").eval()
 
 
 def step(model, run):
@@ -358,6 +362,67 @@ def test_identity_follows_the_training_inputs_only():
     assert worker.identity(run) != worker.identity(replace(run, backend="sdpa"))
     assert worker.identity(run) != worker.identity(replace(run, data_sha=("a",) * 6))
     assert worker.identity(run) != worker.identity(replace(run, config="shared_bidirectional"))
+    # The trainable set of a cell is part of its identity.
+    assert worker.identity(run) != worker.identity(replace(run, config="qkvon_shared_causal"))
+
+
+def test_twinned_checkpoint_round_trip_refuses_a_qkv_checkpoint(tmp_path):
+    run = tiny_run(config="qkvon_distinct_causal")
+    model = tiny_model(trainable="qkvon")
+    worker.check_trainable(model)
+    optimizer = step(model, run)
+    path = tmp_path / "latest.pt"
+    worker.save(path, model, optimizer, 1, run)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    assert len(state["trainable"]) == 1 + 2 * len(TWINNED)
+    assert {name.split(".")[-3] for name in state["trainable"] if name != "embeddings"} == set(
+        TWINNED
+    )
+    fresh = tiny_model(seed=99, trainable="qkvon")
+    restored = torch.optim.AdamW(
+        [p for p in fresh.parameters() if p.requires_grad], lr=run.lr, betas=(0.9, 0.95)
+    )
+    assert worker.restore(path, fresh, restored, run) == 1
+    after = dict(fresh.named_parameters())
+    for name, value in state["trainable"].items():
+        assert torch.equal(after[name].detach(), value), name
+    # A qkv cell has another identity and other parameters.
+    with pytest.raises(RuntimeError):
+        worker.restore(path, tiny_model(), restored, tiny_run())
+
+
+def test_export_carries_the_twins_of_a_qkvon_cell_only(tmp_path, monkeypatch):
+    snapshot = tmp_path / "snapshots" / "single"
+    snapshot.mkdir(parents=True)
+    save_file({"a": torch.zeros(2, 2)}, snapshot / "model.safetensors")
+    (snapshot / "config.json").write_text('{"model_type": "qwen3"}')
+    monkeypatch.setattr(SlotOrthrusRun, "snapshot", property(lambda self: snapshot))
+    model = tiny_model(trainable="qkvon")
+    export(
+        model, tiny_run(config="qkvon_distinct_causal"), tmp_path / "twinned",
+        embeddings=model.embeddings, sps_horizons=3,
+    )
+    tensors = load_file(tmp_path / "twinned" / "slot.safetensors")
+    shared = {"sps_prediction_embeddings", *(f"slot_weights.{i}.weight" for i in range(2))}
+    twins = {
+        f"{kind}.{layer}.{part}weight"
+        for layer in range(2)
+        for kind, part in (("slot_o_proj", ""), ("slot_norms", "0."), ("slot_norms", "1."))
+    }
+    assert set(tensors) == shared | twins
+    index = json.loads((tmp_path / "twinned" / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == {"a"} | shared | twins
+    config = json.loads((tmp_path / "twinned" / "config.json").read_text())
+    assert config["slot_trainable"] == "qkvon"
+    # The twins are the trained weights.
+    attention = model.backbone.model.layers[1].self_attn
+    assert torch.equal(tensors["slot_o_proj.1.weight"], attention.o_proj.slot.weight.bfloat16())
+    assert torch.equal(tensors["slot_norms.1.1.weight"], attention.k_norm.slot.weight.bfloat16())
+    plain = tmp_path / "plain"
+    model = tiny_model()
+    export(model, tiny_run(), plain, embeddings=model.embeddings, sps_horizons=3)
+    assert set(load_file(plain / "slot.safetensors")) == shared
+    assert json.loads((plain / "config.json").read_text())["slot_trainable"] == "qkv"
 
 
 def test_export_writes_a_merged_index_for_a_sharded_snapshot(tmp_path, monkeypatch):
@@ -491,13 +556,24 @@ def test_family_lists_prepare_and_three_phases_per_configuration():
     )
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert set(CONFIGURATIONS.values()) == {
-        ("distinct", "causal"),
-        ("shared", "causal"),
-        ("shared", "bidirectional"),
-        ("distinct", "bidirectional"),
+        (embeddings, mask, trainable)
+        for trainable in ("qkv", "qkvon")
+        for embeddings, mask in (
+            ("distinct", "causal"),
+            ("shared", "causal"),
+            ("shared", "bidirectional"),
+            ("distinct", "bidirectional"),
+        )
     }
     full = SlotOrthrusRun("distinct_bidirectional", "train", 16, 7374, (), nodes=4)
-    assert (full.embeddings, full.mask) == ("distinct", "bidirectional")
+    assert (full.embeddings, full.mask, full.trainable) == ("distinct", "bidirectional", "qkv")
+    # A `qkvon` cell mirrors a `qkv` cell and adds the trainable set of Orthrus.
+    twin = SlotOrthrusRun("qkvon_distinct_bidirectional", "train", 16, 7374, (), nodes=4)
+    assert (twin.embeddings, twin.mask, twin.trainable) == ("distinct", "bidirectional", "qkvon")
+    runs = [run for run in SlotOrthrusRun.experiment_configs() if isinstance(run, SlotOrthrusRun)]
+    assert {run.name: run.trainable for run in runs} == {
+        name: values[2] for name, values in CONFIGURATIONS.items()
+    }
     assert full.dependencies == ()
     assert SlotOrthrusData().train_rows * SlotOrthrusData().context == 966_557_696
     assert list(SlotOrthrusData().limits) == [200_000, 200_000, 175_000]

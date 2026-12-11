@@ -20,7 +20,9 @@ from workloads.adaptation.qwen_slot import export
 from workloads.adaptation.qwen_slot_mtp import pristine_real_path, real_path_drift
 from workloads.adaptation.slot_anchors import (
     PROJECTIONS,
+    TWINNED,
     AnchoredSlots,
+    TwinnedSlots,
     attach_anchored_projections,
     block_kl,
     block_targets,
@@ -29,6 +31,7 @@ from workloads.adaptation.slot_anchors import (
     horizon_metrics,
     round_tokens,
     sample_anchors,
+    set_real_count,
     teacher_states,
 )
 from workloads.evaluation.paper_benchmarks import digest, write_json
@@ -55,10 +58,24 @@ def load_model(run, device):
         run.snapshot, attn_implementation="sdpa", dtype=torch.float32
     )
     sps = PretrainedSPS(base)
-    attach_anchored_projections(sps)
-    return AnchoredSlots(sps, run.horizons, run.embeddings, run.mask, backend=run.backend).to(
-        device
-    )
+    # A `qkvon` cell trains the set Orthrus does: the output projection and the
+    # query and key norms join the q, k, v copies.
+    twinned = run.trainable == "qkvon"
+    attach_anchored_projections(sps, TWINNED if twinned else PROJECTIONS)
+    slots = TwinnedSlots if twinned else AnchoredSlots
+    return slots(sps, run.horizons, run.embeddings, run.mask, backend=run.backend).to(device)
+
+
+def check_trainable(model):
+    """Fail unless only the slot copies of the trained kinds and the embeddings train."""
+    names = dict(model.named_parameters())
+    expected = {"embeddings"} | {
+        f"backbone.model.layers.{index}.self_attn.{name}.slot.weight"
+        for index in range(len(model.backbone.model.layers))
+        for name in model.kinds
+    }
+    if {n for n, p in names.items() if p.requires_grad} != expected:
+        raise RuntimeError("Unexpected trainable parameters")
 
 
 def microbatch(tokens, assistant, index, run, device):
@@ -85,16 +102,16 @@ def logits(model, hidden):
 def sanity(model, input_ids, anchors):
     """Real-path parity, the dense reference and FlexAttention agreement, in fp32."""
     model.set_backend("sdpa")
-    for layer in model.backbone.model.layers:
-        for name in PROJECTIONS:
-            getattr(layer.self_attn, name).real_count = input_ids.shape[1]
+    set_real_count(model, input_ids.shape[1])
     reference = model.backbone(input_ids, use_cache=False).logits
     real, slots = model(input_ids, anchors)
     # Every comparison reorders fp32 reductions over row tensors of different
     # shape, so the bounds are set by rounding at the scale of real logits.
     torch.testing.assert_close(logits(model, real), reference, rtol=1e-4, atol=2e-3)
     report = dict(real=float((logits(model, real) - reference).abs().max()))
-    if not model.shared and not model.bidirectional:
+    # The interleaved reference knows the q, k, v copies only; a twinned cell
+    # is covered by the routing tests instead.
+    if model.kinds == PROJECTIONS and not model.shared and not model.bidirectional:
         dense = dense_logits(model, input_ids, anchors)
         torch.testing.assert_close(logits(model, slots), dense, rtol=1e-3, atol=5e-3)
         report["dense"] = float((logits(model, slots) - dense).abs().max())
@@ -171,6 +188,7 @@ def identity(run):
         context=run.context,
         source=run.source,
         backend=run.backend,
+        trainable=run.trainable,
         data=list(run.data_sha),
     )
 
@@ -257,11 +275,8 @@ def train(run, work):
     model = load_model(run, device).eval()
     head = model.backbone.lm_head.weight
     names = dict(model.named_parameters())
+    check_trainable(model)
     trainable = [p for p in names.values() if p.requires_grad]
-    if {n for n, p in names.items() if p.requires_grad} != {"embeddings"} | {
-        n for n in names if ".slot." in n
-    }:
-        raise RuntimeError("Unexpected trainable parameters")
     probe = run.phase == "probe"
     report = pristine = None
     if rank == 0:
