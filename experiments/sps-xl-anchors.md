@@ -87,6 +87,10 @@ while its first horizon falls from 0.949 to 0.933 and its KL there rises from 0.
 Validation KL ends at 2.804 and 2.906 against 2.854 and 2.950, flat over the last 25 steps.
 Greedy top-1 against the corpus text is 0.158 and 0.161, with each teacher at 0.49.
 
+Scored row by row with the same anchors, the KL gain holds on every one of the 32 held-out
+rows in both cells, by 0.016 to 0.091. The agreement gain holds on 26 rows of 32 in the causal
+cell and on 20 in the SPS cell, so only the causal one is consistent across rows.
+
 # Conclusions
 
 Pretraining with predict tokens transfers to the anchored drafter, but only as a solved
@@ -99,9 +103,10 @@ during training, from 0.996 to 0.949, so the shared projection copies have to se
 pretrained first horizon and the new deeper horizons at once.
 
 The output projection copies help a little and change nothing between the arms. The
-held-out KL falls by about 0.05 in both cells and every horizon but the last gains in
-agreement, but these gains are far smaller than what still separates the drafter from its
-teacher at horizons 2 to 8. The SPS arm's lead stays confined to the first horizon, 0.933
+held-out KL falls by about 0.05 in both cells, on every held-out row, and every horizon but
+the last gains in agreement, but these gains are far smaller than what still separates the
+drafter from its teacher at horizons 2 to 8. The gain in agreement is consistent across
+rows only in the causal cell. The SPS arm's lead stays confined to the first horizon, 0.933
 against 0.871 with the copies; from horizon 2 on the two cells agree within 0.010 and the
 SPS KL is higher at every horizon. At this budget the missing output projection is not what
 held the deeper horizons back. The two runs had half the ranks of the first ones, which
