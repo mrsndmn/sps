@@ -54,8 +54,18 @@ step. On the same 32 held-out test rows it reaches KL 3.497 and agreement 0.248,
 4.028 and 0.169 after 300 steps. Validation KL fell from 3.677 at step 1000 to 3.392 at the
 end and is flat over the last thousand steps. Agreement by horizon is 0.941, 0.727, 0.604
 and 0.515 at horizons 1–4, 0.305 at 8, 0.166 at 16 and 0.096 at 32, so a round yields 3.40
-tokens from eight drafts and no more from thirty-two. The other three configurations are
-still running or queued.
+tokens from eight drafts and no more from thirty-two.
+
+The two-epoch run of `shared_causal` finished on the same nodes at the same step time. On
+the same test rows the two causal configurations pair one to one:
+
+| Configuration | Held-out KL | Greedy agreement with teacher | Tokens per verify round |
+|---------------|-------------|-------------------------------|-------------------------|
+| distinct_causal | 3.497 | 0.248 | 3.40 |
+| shared_causal | 3.506 | 0.247 | 3.39 |
+
+Their agreements differ by at most 0.007 at any horizon and their validation curves by at
+most 0.009 nats. The two bidirectional configurations are still running or queued.
 
 Tokens per verify round above counts the first draft as slot 1 of a group anchored on the
 pending token. The fused serving loop, retired on 2026-12-11, could not use that slot: it
@@ -75,8 +85,10 @@ the second horizon in 47% of those rounds against 67% after accepted drafts.
 # Conclusions
 
 The embedding parameterisation and the mask do not separate the configurations at the
-short budget: held-out KL differs by 0.006 and agreement by 0.001. The per-horizon
-embedding with the causal mask, the original design, stays the default.
+short budget: held-out KL differs by 0.006 and agreement by 0.001. Two epochs do not
+separate the two causal configurations either: KL 3.497 against 3.506, agreement 0.248
+against 0.247. The per-horizon embedding with the causal mask, the original design, stays
+the default.
 
 Greedy drafts already match the teacher at the first position in 94% of cases. The full
 budget moves the held-out yield from 2.95 to 3.40 tokens per verify round: the third and
@@ -134,3 +146,4 @@ MBPP in the serving path.
   training forward on 24 corpus rows used as prompts, none of the 162 pairs with a reference
   margin of 0.5 nat or more disagreed, at a mean KL of 0.002; a reference on the frozen
   weights instead of the twins disagreed on 23 of 180 such pairs.
+- 2026-12-12: Recorded the two-epoch run of `shared_causal` beside `distinct_causal`.
