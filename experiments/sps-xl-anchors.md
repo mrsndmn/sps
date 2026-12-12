@@ -66,6 +66,27 @@ A step took 22.8 s in the causal cell and 24.8 s in the SPS cell, twice the firs
 on half the ranks, each row gave 1,020 valid anchor-horizon pairs, and peak memory was 41.6
 and 44.0 GiB per GPU against 38.7 and 41.1 before.
 
+Both 300-step runs of the `qkvon` cells finished on one instance at 22.9 s and 24.9 s per
+step, with the backbone audited unchanged. They share the rows and the sampled anchors with
+the first cells, so the four scores pair one to one on the same 32,649 pairs.
+
+| Cell | Held-out KL | Greedy agreement with teacher | Tokens per verify round |
+|-----|-------------|-------------------------------|-------------------------|
+| Causal, q, k, v copies | 2.877 | 0.255 | 2.27 |
+| Causal, with output projection copies | 2.827 | 0.262 | 2.31 |
+| SPS, q, k, v copies | 2.949 | 0.263 | 2.40 |
+| SPS, with output projection copies | 2.905 | 0.265 | 2.39 |
+
+The output projection copies lower the held-out KL by 0.050 in the causal cell and by 0.044 in
+the SPS cell, and raise the agreement by 0.007 and 0.002. Agreement by horizon with the copies,
+horizons 1 to 8: causal 0.871, 0.397, 0.234, 0.149, 0.128, 0.114, 0.095, 0.102; SPS 0.933,
+0.387, 0.226, 0.144, 0.129, 0.112, 0.094, 0.092. At horizons 2 to 8 the causal cell gains up
+to 0.014 in agreement, losing 0.001 at the last horizon, and its KL is 0.03 to 0.09 lower at
+every horizon; the SPS cell gains up to 0.013 in agreement and its KL is 0.03 to 0.08 lower,
+while its first horizon falls from 0.949 to 0.933 and its KL there rises from 0.012 to 0.022.
+Validation KL ends at 2.804 and 2.906 against 2.854 and 2.950, flat over the last 25 steps.
+Greedy top-1 against the corpus text is 0.158 and 0.161, with each teacher at 0.49.
+
 # Conclusions
 
 Pretraining with predict tokens transfers to the anchored drafter, but only as a solved
@@ -76,6 +97,15 @@ faster and no better than on the causal model: their agreement is equal within 0
 their KL is slightly worse. The first horizon also drifts away from its pretrained solution
 during training, from 0.996 to 0.949, so the shared projection copies have to serve the
 pretrained first horizon and the new deeper horizons at once.
+
+The output projection copies help a little and change nothing between the arms. The
+held-out KL falls by about 0.05 in both cells and every horizon but the last gains in
+agreement, but these gains are far smaller than what still separates the drafter from its
+teacher at horizons 2 to 8. The SPS arm's lead stays confined to the first horizon, 0.933
+against 0.871 with the copies; from horizon 2 on the two cells agree within 0.010 and the
+SPS KL is higher at every horizon. At this budget the missing output projection is not what
+held the deeper horizons back. The two runs had half the ranks of the first ones, which
+changes only how long a step takes.
 
 These are in-domain estimates on pretraining rows under independent greedy acceptance,
 not task-level speedups, and KL is taken against a different teacher in each arm, so
@@ -112,3 +142,4 @@ pretrained solution while the others learn.
   about twice the time.
 - 2026-12-12: Both `qkvon` probes passed on one instance of two GPUs and their
   300-step runs were queued from the same commit.
+- 2026-12-12: Recorded the two 300-step runs of the `qkvon` cells beside the first cells.
