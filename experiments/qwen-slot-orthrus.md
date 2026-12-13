@@ -56,19 +56,22 @@ end and is flat over the last thousand steps. Agreement by horizon is 0.941, 0.7
 and 0.515 at horizons 1–4, 0.305 at 8, 0.166 at 16 and 0.096 at 32, so a round yields 3.40
 tokens from eight drafts and no more from thirty-two.
 
-The two-epoch runs of `shared_causal` and `shared_bidirectional` finished on the same
-nodes at the same step time. On the same test rows the three finished configurations pair
-one to one:
+The two-epoch runs of `shared_causal`, `shared_bidirectional` and
+`distinct_bidirectional` finished on the same nodes at the same step time. On the same
+test rows all four cells of the embedding-by-mask table pair one to one:
 
 | Configuration | Held-out KL | Greedy agreement with teacher | Tokens per verify round |
 |---------------|-------------|-------------------------------|-------------------------|
 | distinct_causal | 3.497 | 0.248 | 3.40 |
 | shared_causal | 3.506 | 0.247 | 3.39 |
 | shared_bidirectional | 3.489 | 0.248 | 3.39 |
+| distinct_bidirectional | 3.470 | 0.250 | 3.40 |
 
-Any two of them differ by at most 0.007 in agreement at any horizon, by at most 0.009
-nats on the validation curves and by 0.017 nats in held-out KL. `distinct_bidirectional`
-is still running.
+The four differ by at most 0.010 in agreement at any horizon, by at most 0.018 nats on
+the validation curves and by 0.036 nats in held-out KL. Both bidirectional cells sit
+below both causal cells and both per-horizon cells below both shared cells, by 0.011–0.027
+nats each; the held-out KL fell from 3.665 at step 1000 to 3.384 at the end for
+`distinct_bidirectional`, the lowest of the four at every checkpoint.
 
 Tokens per verify round above counts the first draft as slot 1 of a group anchored on the
 pending token. The fused serving loop, retired on 2026-12-11, could not use that slot: it
@@ -88,10 +91,12 @@ the second horizon in 47% of those rounds against 67% after accepted drafts.
 # Conclusions
 
 The embedding parameterisation and the mask do not separate the configurations at the
-short budget: held-out KL differs by 0.006 and agreement by 0.001. Two epochs do not
-separate three of them either: KL 3.489–3.506 and agreement 0.247–0.248 for the two causal
-configurations and for `shared_bidirectional`, whose slots read every slot of their group.
-The per-horizon embedding with the causal mask, the original design, stays the default.
+short budget: held-out KL differs by 0.006 and agreement by 0.001. Two epochs leave the
+four cells within KL 3.470–3.506 and agreement 0.247–0.250. The bidirectional mask is
+ahead of the causal one by 0.01–0.03 nats and a per-horizon embedding ahead of a shared one
+by the same amount, consistently in direction, but the gain is a few thousandths of a
+token per round. The per-horizon embedding with the causal mask, the original design,
+stays the default.
 
 Greedy drafts already match the teacher at the first position in 94% of cases. The full
 budget moves the held-out yield from 2.95 to 3.40 tokens per verify round: the third and
@@ -151,3 +156,4 @@ MBPP in the serving path.
   weights instead of the twins disagreed on 23 of 180 such pairs.
 - 2026-12-12: Recorded the two-epoch run of `shared_causal` beside `distinct_causal`.
 - 2026-12-13: Recorded the two-epoch run of `shared_bidirectional`.
+- 2026-12-13: Recorded the two-epoch run of `distinct_bidirectional`; all four cells of the embedding-by-mask table are in.
