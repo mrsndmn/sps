@@ -13,7 +13,15 @@ import sys
 
 import pytest
 
-from experiments.qwen_slot_onpolicy import QwenSlotOnpolicy, TracePack, TraceSelect, TraceShard
+from experiments.qwen_slot_onpolicy import (
+    ONPOLICY_DATA_SHA,
+    BaselineShortEval,
+    OnpolicyShort,
+    QwenSlotOnpolicy,
+    TracePack,
+    TraceSelect,
+    TraceShard,
+)
 from orchestration.named.registry import family_runs
 from workloads.adaptation import nemotron_corpus as corpus
 from workloads.adaptation import nemotron_traces as traces
@@ -73,8 +81,34 @@ def test_configuration_shape_and_selection_imports():
         TraceSelect,
         *([TraceShard] * 8),
         TracePack,
+        OnpolicyShort,
+        BaselineShortEval,
     ]
-    assert {run.name for run in configs} == {"select", "pack", *[f"shard-{i}" for i in range(8)]}
+    assert {run.name for run in configs} == {
+        "select",
+        "pack",
+        "distinct_causal",
+        "baseline-short",
+        *[f"shard-{i}" for i in range(8)],
+    }
+    short = configs[10]
+    assert isinstance(short, OnpolicyShort)
+    assert (short.config, short.nodes, short.gpus, short.steps) == ("distinct_causal", 4, 16, 300)
+    assert (short.interval, short.batch, short.epochs, short.val_rows) == (50, 128, 1, 32)
+    assert short.data_sha == ONPOLICY_DATA_SHA and len(short.data_sha) == 6
+    assert short.data.name == "data-onpolicy"
+    assert short.steps * short.batch <= short.epochs * 385_882
+    assert [name for name, _ in short.evaluation_sets] == ["onpolicy", "corpus"]
+    assert short.evaluation_sets[0][1].name == "data-onpolicy"
+    assert short.evaluation_sets[1][1].name == "data"
+    assert short.output.name == "short"
+    assert (short.embeddings, short.mask, short.trainable) == ("distinct", "causal", "qkv")
+    baseline = configs[11]
+    assert isinstance(baseline, BaselineShortEval)
+    assert baseline.checkpoint.name == "final.pt"
+    assert baseline.checkpoint.parent.name == "short"
+    assert [name for name, _ in baseline.evaluation_sets] == ["onpolicy", "corpus"]
+    assert baseline.output.name == "baseline-short-eval"
     select = configs[0]
     assert select.limits == (200_000, 200_000, 175_000)
     assert select.reserve == 400_000
@@ -91,11 +125,21 @@ def test_configuration_shape_and_selection_imports():
 
 def test_named_launcher_wires_every_phase():
     launches = {run.name: run for run in family_runs("qwen-slot-onpolicy").values()}
-    assert set(launches) == {"select", "pack", *[f"shard-{i}" for i in range(8)]}
+    assert set(launches) == {
+        "select",
+        "pack",
+        "distinct_causal",
+        "baseline-short",
+        *[f"shard-{i}" for i in range(8)],
+    }
     assert launches["select"].phase == "select"
     assert launches["select"].script == "scripts/adaptation/qwen_slot_onpolicy.py"
     assert launches["select"].args == ("select", "select")
     assert launches["pack"].args == ("pack", "pack")
+    assert launches["distinct_causal"].phase == "short"
+    assert launches["distinct_causal"].args == ("distinct_causal", "short")
+    assert launches["baseline-short"].phase == "eval"
+    assert launches["baseline-short"].args == ("baseline-short", "eval")
 
 
 def test_acceptance_rule():
@@ -369,6 +413,71 @@ def test_requirements_gate_phases():
     assert cli.requirements(pack, runs) == [
         (runs[(f"shard-{index}", "trace")].output, "done.json") for index in range(8)
     ]
+    short = runs[("distinct_causal", "short")]
+    baseline = runs[("baseline-short", "eval")]
+    assert cli.requirements(short, runs) == [(pack.output, "manifest.json")]
+    assert cli.requirements(baseline, runs) == [
+        (pack.output, "manifest.json"),
+        (baseline.checkpoint.parent, "final.pt"),
+    ]
+
+
+def test_check_onpolicy_corpus_matches_manifest(tmp_path, monkeypatch):
+    cli = _cli_module()
+    monkeypatch.setattr(OnpolicyShort, "root", tmp_path)
+    run = OnpolicyShort()
+    work = tmp_path / "data-onpolicy"
+    work.mkdir()
+    names = ("train", "train.mask", "val", "val.mask", "test", "test.mask")
+    manifest = {"sha256": {name: sha for name, sha in zip(names, ONPOLICY_DATA_SHA)}}
+    (work / "manifest.json").write_text(json.dumps(manifest))
+    cli.check_onpolicy_corpus(run)
+    manifest["sha256"]["train"] = "0" * 64
+    (work / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="digests"):
+        cli.check_onpolicy_corpus(run)
+
+
+def test_short_preview_is_multi_node_and_baseline_eval_is_single_gpu():
+    native = preview(
+        "scripts/adaptation/qwen_slot_onpolicy.py",
+        "distinct_causal",
+        "short",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    named = preview(
+        "scripts/run_train_jobs.py",
+        "--experiment",
+        "qwen-slot-onpolicy/distinct_causal",
+        "--phase",
+        "short",
+        "--dry",
+    )
+    assert native == named
+    payload = native["payload"]
+    assert payload["instance_type"] == "a100.4gpu"
+    assert (payload["n_workers"], payload["processes_per_worker"]) == (4, 4)
+    assert payload["env_variables"]["SPS_MPI_NODES"] == "4"
+    assert payload["env_variables"]["SPS_MPI_GPUS_PER_NODE"] == "4"
+    assert "torch.distributed.run" not in payload["script"]
+    assert native["output_dir"] == str(OnpolicyShort().output)
+    command = shlex.split(shlex.split(payload["script"])[-1])
+    assert command[-4:] == ["distinct_causal", "short", "--worker", "train"]
+
+    baseline = preview(
+        "scripts/adaptation/qwen_slot_onpolicy.py",
+        "baseline-short",
+        "eval",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    body = baseline["payload"]
+    assert body["instance_type"] == "a100.1gpu"
+    assert (body["n_workers"], body["processes_per_worker"]) == (1, 1)
+    assert baseline["output_dir"] == str(BaselineShortEval().output)
+    command = shlex.split(shlex.split(body["script"])[-1])
+    assert command[-4:] == ["baseline-short", "eval", "--worker", "eval"]
 
 
 def test_stop_ids_reads_generation_config(tmp_path):
@@ -499,3 +608,33 @@ def test_generate_preserves_prompt_order(tmp_path, monkeypatch):
     assert records[1]["rejected"] == "no_generation_room"
     assert records[0]["rejected"] is None and records[2]["rejected"] is None
     assert records[0]["messages"][-1] == {"role": "assistant", "content": "A"}
+
+
+def test_scores_record_keeps_own_flat_and_names_multiple_sets():
+    from workloads.adaptation import qwen_slot_orthrus as worker
+
+    own = dict(kl=1.0, agreement=0.5)
+    assert worker.scores_record({"own": own}) == own
+    both = {"onpolicy": own, "corpus": dict(kl=2.0, agreement=0.25)}
+    assert worker.scores_record(both) == {"sets": both}
+
+
+def test_identity_records_evaluation_sets_only_when_defined():
+    from workloads.adaptation import qwen_slot_orthrus as worker
+
+    short = worker.identity(OnpolicyShort())
+    assert short["data"] == list(ONPOLICY_DATA_SHA)
+    assert short["evaluation_sets"] == [
+        ("onpolicy", str(OnpolicyShort().data)),
+        ("corpus", str(OnpolicyShort().evaluation_sets[1][1])),
+    ]
+    baseline = BaselineShortEval()
+    assert [name for name, _ in baseline.evaluation_sets] == ["onpolicy", "corpus"]
+    plain = worker.identity(
+        type("Run", (), dict(
+            config="distinct_causal", horizons=32, anchors=256, steps=300, batch=128,
+            lr=2e-4, warmup=0.05, seed=1337, context=2048,
+            source="s", backend="flex_attention", data_sha=("a",),
+        ))()
+    )
+    assert "evaluation_sets" not in plain

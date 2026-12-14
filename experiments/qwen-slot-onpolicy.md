@@ -13,6 +13,11 @@ same corpus format, let anchored slot-MTP train on the model's own responses
 contiguous per-shard prompt files), eight `TraceShard` vLLM generation jobs and one
 `TracePack` job. Workers live in `src/workloads/adaptation/nemotron_traces.py`.
 
+Training function: `workloads.adaptation.qwen_slot_orthrus.train`, run by
+`OnpolicyShort` on the 16-GPU short phase. `BaselineShortEval` cross-evaluates the
+off-policy short checkpoint on both held-out sets with
+`workloads.adaptation.qwen_slot_orthrus.evaluate_checkpoint`.
+
 ## Results
 
 Not run yet.
@@ -25,3 +30,5 @@ TBD.
 
 - 2026-12-14: family scaffolded (select / trace shards / pack), unit tests, no jobs
   submitted.
+- 2026-12-14: added the `OnpolicyShort` 16-GPU short phase and `BaselineShortEval`
+  cross-evaluation phase; both validation sets are scored at every milestone.

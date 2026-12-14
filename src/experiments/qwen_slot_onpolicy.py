@@ -11,15 +11,27 @@ from typing import ClassVar
 
 from experiments.environment import COMMON_ROOT, HF_HOME
 from experiments.launch import Launch
-from experiments.qwen_slot_orthrus import SlotOrthrusData
+from experiments.qwen_slot_orthrus import CONFIGURATIONS, SlotOrthrusData
+import experiments.qwen_slot_orthrus as orthrus
 
 ROOT = COMMON_ROOT / "qwen3-instruct-slot-onpolicy-v1"
+CORPUS_DATA = orthrus.ROOT / "data"
 SHARDS = 8
 CONCURRENCY = 512
 SCRIPT = "scripts/adaptation/qwen_slot_onpolicy.py"
 SUITE = "ar-sps-qwen3-1.7b-instruct"
 RUNTIME = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
 RUNTIME_COMMIT = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
+CONFIG = "distinct_causal"
+SOURCE = orthrus.SOURCE
+ONPOLICY_DATA_SHA = (
+    "5e56d9c5728ce3d031311f36cb1d8e6f6a08ea64b063f51d495ef5040407b3e2",
+    "14b807dd67c3551438707fa47ec1356c95f9a18d774cd9a7cf7b237b754b8ed5",
+    "e34484ed17bd3b3a87abe565a2dae5491453f6410df4d9e933d64d2aa2e49137",
+    "d62119f785a1d04b849e6e0a88c40452515d1045079598031b72b5c12c396490",
+    "e0bcd6284dfbc593586dfaab4835b27af45c896e53383443a10381c5149ee2b2",
+    "9ceb4ea764aa4f9de176b15af16061841b19e4739fc093d606df96cecff08ca8",
+)
 
 # Selection parameters are the corpus's own, imported from the Orthrus family so
 # the on-policy prompts are identical to the corpus-trained runs.
@@ -111,6 +123,121 @@ class TracePack:
         return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / self.source
 
 
+@dataclass(frozen=True)
+class OnpolicyShort:
+    """Short run of the Orthrus-recipe drafter on the on-policy corpus."""
+
+    config: str = CONFIG
+    phase: str = "short"
+    gpus: int = 16
+    nodes: int = 4
+    steps: int = 300
+    interval: int = 50
+    epochs: int = 1
+    horizons: int = 32
+    anchors: int = 256
+    batch: int = 128
+    context: int = 2048
+    lr: float = 2e-4
+    betas: tuple = (0.9, 0.95)
+    decay: float = 0.0
+    warmup: float = 0.05
+    clip: float = 1.0
+    seed: int = 1337
+    val_rows: int = 32
+    chunk: int = 512
+    backend: str = "flex_attention"
+    mode: str = "qkv_sps"
+    source: str = SOURCE
+    timeout_hours: float = 6.0
+    attempt: str = ""
+    data_sha: tuple[str, ...] = ONPOLICY_DATA_SHA
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def name(self):
+        return self.config
+
+    @property
+    def embeddings(self):
+        return CONFIGURATIONS[self.config][0]
+
+    @property
+    def mask(self):
+        return CONFIGURATIONS[self.config][1]
+
+    @property
+    def trainable(self):
+        return CONFIGURATIONS[self.config][2]
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / self.source
+
+    @property
+    def data(self):
+        return self.root / "data-onpolicy"
+
+    @property
+    def evaluation_sets(self):
+        return (("onpolicy", self.data), ("corpus", CORPUS_DATA))
+
+    @property
+    def output(self):
+        return self.root / self.config / (self.phase + self.attempt)
+
+
+@dataclass(frozen=True)
+class BaselineShortEval:
+    """Cross-evaluation of the off-policy short checkpoint on the on-policy rows."""
+
+    config: str = CONFIG
+    phase: str = "eval"
+    name: str = "baseline-short"
+    gpus: int = 1
+    nodes: int = 1
+    val_rows: int = 32
+    horizons: int = 32
+    anchors: int = 256
+    context: int = 2048
+    seed: int = 1337
+    chunk: int = 512
+    backend: str = "flex_attention"
+    mode: str = "qkv_sps"
+    source: str = SOURCE
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def embeddings(self):
+        return CONFIGURATIONS[self.config][0]
+
+    @property
+    def mask(self):
+        return CONFIGURATIONS[self.config][1]
+
+    @property
+    def trainable(self):
+        return CONFIGURATIONS[self.config][2]
+
+    @property
+    def snapshot(self):
+        return HF_HOME / "hub/models--Qwen--Qwen3-1.7B/snapshots" / self.source
+
+    @property
+    def checkpoint(self):
+        return orthrus.ROOT / self.config / "short" / "final.pt"
+
+    @property
+    def evaluation_sets(self):
+        return (("onpolicy", self.root / "data-onpolicy"), ("corpus", CORPUS_DATA))
+
+    @property
+    def output(self):
+        return self.root / "baseline-short-eval"
+
+
 class QwenSlotOnpolicy:
     @classmethod
     def experiment_configs(cls):
@@ -118,6 +245,8 @@ class QwenSlotOnpolicy:
             TraceSelect(),
             *(TraceShard(index) for index in range(SHARDS)),
             TracePack(),
+            OnpolicyShort(),
+            BaselineShortEval(),
         ]
 
     @classmethod
