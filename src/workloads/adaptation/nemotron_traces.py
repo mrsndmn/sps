@@ -169,7 +169,6 @@ def generate(shard, work):
     engine = LLM(
         model=str(shard.snapshot),
         dtype="bfloat16",
-        enforce_eager=True,
         max_model_len=shard.context,
         max_num_seqs=shard.concurrency,
         gpu_memory_utilization=0.9,
