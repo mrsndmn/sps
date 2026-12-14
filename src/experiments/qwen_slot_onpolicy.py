@@ -18,6 +18,8 @@ SHARDS = 8
 CONCURRENCY = 256
 SCRIPT = "scripts/adaptation/qwen_slot_onpolicy.py"
 SUITE = "ar-sps-qwen3-1.7b-instruct"
+RUNTIME = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
+RUNTIME_COMMIT = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
 
 # Selection parameters are the corpus's own, imported from the Orthrus family so
 # the on-policy prompts are identical to the corpus-trained runs.
@@ -55,6 +57,8 @@ class TraceShard:
     phase: str = "trace"
     context: int = _SEL.context
     source: str = _SEL.source
+    runtime_commit: str = RUNTIME_COMMIT
+    runtime: ClassVar = RUNTIME
     root: ClassVar = ROOT
     script: ClassVar = SCRIPT
 

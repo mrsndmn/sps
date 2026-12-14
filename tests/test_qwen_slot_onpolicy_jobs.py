@@ -283,3 +283,89 @@ def test_requirements_gate_phases():
     assert cli.requirements(pack, runs) == [
         (runs[(f"shard-{index}", "trace")].output, "done.json") for index in range(8)
     ]
+
+
+def test_stop_ids_reads_generation_config(tmp_path):
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [151645, 151643]})
+    )
+    tokenizer = type("Tok", (), {"eos_token_id": 151645})()
+    assert traces._stop_ids(tokenizer, tmp_path) == [151643, 151645]
+    assert traces._stop_ids(tokenizer, tmp_path / "missing") == [151645]
+
+
+def test_generate_empty_shard_creates_empty_records_file(tmp_path, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(TraceShard, "root", tmp_path)
+    tokenizer = Characters()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(traces, "_stop_ids", lambda tokenizer, snapshot: [151645])
+
+    prompts = tmp_path / "traces" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "shard-0.jsonl").write_text("")
+    work = tmp_path / "traces" / "shard-0"
+    work.mkdir(parents=True)
+    traces.generate(TraceShard(0), work)
+    assert (work / "records.jsonl").read_text() == ""
+    assert (work / "done.json").is_file()
+
+
+class SimpleTokenizer:
+    eos_token_id = 151645
+
+    def apply_chat_template(
+        self, messages, tokenize=False, add_generation_prompt=False, enable_thinking=False
+    ):
+        return "|".join(message["content"] for message in messages)
+
+    def __call__(self, text, add_special_tokens=False, **kwargs):
+        return {"input_ids": [ord(char) for char in text]}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(chr(value) for value in ids)
+
+
+def test_generate_preserves_prompt_order(tmp_path, monkeypatch):
+    import types
+    import transformers
+
+    monkeypatch.setattr(TraceShard, "root", tmp_path)
+    tokenizer = SimpleTokenizer()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(traces, "_stop_ids", lambda tokenizer, snapshot: [151645])
+
+    vllm = types.ModuleType("vllm")
+    vllm.SamplingParams = lambda **kw: kw
+    vllm.LLM = type(
+        "LLM",
+        (),
+        {
+            "__init__": lambda self, **kw: None,
+            "generate": lambda self, prompts, params, use_tqdm=False: [
+                type("Resp", (), {"outputs": [type("Out", (), {"token_ids": [65, 151645], "finish_reason": "stop"})()]})()
+                for _ in prompts
+            ],
+        },
+    )
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+
+    prompts = tmp_path / "traces" / "prompts"
+    prompts.mkdir(parents=True)
+    context = 32
+    rows = [
+        {"uuid": "u0", "domain": "chat", "messages": [turn("user", "Q")]},
+        {"uuid": "u1", "domain": "chat", "messages": [turn("user", "L" * context)]},
+        {"uuid": "u2", "domain": "chat", "messages": [turn("user", "Q2")]},
+    ]
+    (prompts / "shard-0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    work = tmp_path / "traces" / "shard-0"
+    work.mkdir(parents=True)
+    traces.generate(replace(TraceShard(0), context=context), work)
+
+    records = [json.loads(line) for line in (work / "records.jsonl").open()]
+    assert [record["uuid"] for record in records] == ["u0", "u1", "u2"]
+    assert records[1]["rejected"] == "no_generation_room"
+    assert records[0]["rejected"] is None and records[2]["rejected"] is None
+    assert records[0]["messages"][-1] == {"role": "assistant", "content": "A"}

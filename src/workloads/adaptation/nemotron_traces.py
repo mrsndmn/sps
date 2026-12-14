@@ -94,54 +94,66 @@ def select_split(data, work):
     )
 
 
+def _stop_ids(tokenizer, snapshot):
+    """Every eos token the model can emit, so a generated answer strips cleanly."""
+    path = Path(snapshot) / "generation_config.json"
+    if path.is_file():
+        value = json.loads(path.read_text()).get("eos_token_id")
+        if isinstance(value, list):
+            return sorted(set(value))
+        if isinstance(value, int):
+            return [value]
+    return [tokenizer.eos_token_id]
+
+
 def generate(shard, work):
     """Generate greedy traces for one prompt shard and write its record file."""
     from transformers import AutoTokenizer
-    from vllm import LLM, SamplingParams
 
     work = Path(work)
     tokenizer = AutoTokenizer.from_pretrained(shard.snapshot)
-    eos = tokenizer.eos_token_id
+    stop_ids = _stop_ids(tokenizer, shard.snapshot)
     prompts = [json.loads(line) for line in shard.prompts.open()]
     out_file = work / "records.jsonl"
     done = {json.loads(line)["uuid"] for line in out_file.open()} if out_file.exists() else set()
     todo = [prompt for prompt in prompts if prompt["uuid"] not in done]
     if not todo:
+        out_file.touch()
         write_json(work / "done.json", {"shard": shard.index, "records": len(prompts)})
         return
 
-    engine = LLM(
-        model=str(shard.snapshot),
-        dtype="bfloat16",
-        enforce_eager=True,
-        max_model_len=shard.context,
-        max_num_seqs=shard.concurrency,
-        gpu_memory_utilization=0.9,
-    )
-    records = []
+    records = {}
     ready = []
     for prompt in todo:
         text = _prompt_text(tokenizer, prompt["messages"])
         ids = tokenizer(text, add_special_tokens=False)["input_ids"]
         sha = _sha256(text)
         if len(ids) >= shard.context:
-            records.append(
-                dict(
-                    uuid=prompt["uuid"],
-                    domain=prompt["domain"],
-                    prompt_sha256=sha,
-                    finish_reason=None,
-                    rejected="no_generation_room",
-                )
+            records[prompt["uuid"]] = dict(
+                uuid=prompt["uuid"],
+                domain=prompt["domain"],
+                prompt_sha256=sha,
+                finish_reason=None,
+                rejected="no_generation_room",
             )
         else:
             ready.append((prompt, ids, sha))
     if ready:
+        from vllm import LLM, SamplingParams
+
+        engine = LLM(
+            model=str(shard.snapshot),
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=shard.context,
+            max_num_seqs=shard.concurrency,
+            gpu_memory_utilization=0.9,
+        )
         params = [
             SamplingParams(
                 temperature=0,
                 max_tokens=shard.context - len(ids),
-                stop_token_ids=[eos],
+                stop_token_ids=stop_ids,
             )
             for _, ids, _ in ready
         ]
@@ -151,9 +163,9 @@ def generate(shard, work):
         for (prompt, ids, sha), response in zip(ready, outputs, strict=True):
             out, = response.outputs
             token_ids = list(out.token_ids)
-            if token_ids and token_ids[-1] == eos:
+            if token_ids and token_ids[-1] in stop_ids:
                 token_ids = token_ids[:-1]
-            text = tokenizer.decode(token_ids, skip_special_tokens=False)
+            text = tokenizer.decode(token_ids, skip_special_tokens=False).strip()
             record = dict(
                 uuid=prompt["uuid"],
                 domain=prompt["domain"],
@@ -165,12 +177,12 @@ def generate(shard, work):
                 record["messages"] = prompt["messages"] + [
                     {"role": "assistant", "content": text}
                 ]
-            records.append(record)
+            records[prompt["uuid"]] = record
 
     with out_file.open("a") as stream:
-        for record in records:
-            stream.write(json.dumps(record) + "\n")
-    rejected = Counter(r["rejected"] for r in records if r["rejected"])
+        for prompt in todo:
+            stream.write(json.dumps(records[prompt["uuid"]]) + "\n")
+    rejected = Counter(r["rejected"] for r in records.values() if r["rejected"])
     write_json(
         work / "done.json",
         dict(shard=shard.index, records=len(prompts), rejected=dict(rejected)),
@@ -276,6 +288,7 @@ def pack(run, work):
         holdout_rows=run.holdout_rows,
         limits=dict(zip(corpus.DOMAINS, run.limits, strict=True)),
         reserve=run.reserve,
+        selected={domain: per_domain[domain]["total"] for domain in corpus.DOMAINS},
         topup=topup,
         shortfall_tokens=max(0, needed - available),
         conversations={

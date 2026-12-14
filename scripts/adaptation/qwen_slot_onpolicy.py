@@ -45,8 +45,9 @@ def launch_body(run, stage):
         else "pack"
     )
     worker = [run.script, run.name, run.phase, "--worker", action]
+    python = str(run.runtime / "python") if isinstance(run, TraceShard) else str(PYTHON)
     body.update(
-        script=shlex.join([str(PYTHON), *worker]),
+        script=shlex.join([python, *worker]),
         job_desc=f"sps-qwen-slot-onpolicy {run.name} {run.phase} #d.tarasov @mrsndmn",
     )
     return body
@@ -63,6 +64,8 @@ def main():
     run = runs.get((args.name, args.phase))
     if run is None:
         parser.error("Unknown experiment")
+    if isinstance(run, TraceShard) and (run.runtime / "source-commit.txt").read_text().strip() != run.runtime_commit:
+        raise RuntimeError("Unexpected vLLM runtime revision")
     if args.worker:
         if os.environ["SPS_JOB_OUTPUT"] != str(run.output):
             raise ValueError("Wrong worker output")
