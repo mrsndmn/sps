@@ -13,7 +13,7 @@ from workloads.adaptation import nemotron_corpus as corpus
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
 RESERVED = ("<|", "<think>", "</think>")
-GENERATE_BATCH = 4096
+GENERATE_BATCH = 8000
 
 
 def _sha256(text):
