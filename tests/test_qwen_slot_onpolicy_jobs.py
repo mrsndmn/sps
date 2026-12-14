@@ -242,6 +242,40 @@ def test_pack_rejects_a_prompt_mismatch(tmp_path, monkeypatch):
         traces.pack(run, work)
 
 
+def test_pack_handles_a_rejected_last_record(tmp_path, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(TracePack, "root", tmp_path)
+    tokenizer = Characters()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(corpus, "encode_all", _serial_encode)
+
+    def make(i, rejected=False):
+        messages = [turn("user", "Q" + str(i)), turn("assistant", "A" + str(i))]
+        prompt_text = tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        return dict(
+            uuid=f"u{i}",
+            domain="chat",
+            order=i,
+            prompt_sha256=traces._sha256(prompt_text),
+            finish_reason="length" if rejected else "stop",
+            rejected="truncated" if rejected else None,
+            generated_ids=[65],
+            messages=messages,
+        )
+
+    # The last record is rejected (no `messages`); the leaked-variable bug used to
+    # crash here with KeyError: 'messages'.
+    records = [make(0), make(1, rejected=True)]
+    _write_records(tmp_path, 0, records)
+    run = replace(TracePack(), shards=1, limits=(1, 0, 0), reserve=0, context=16, train_rows=1, holdout_rows=1)
+    work = tmp_path / "data-onpolicy"
+    work.mkdir(parents=True)
+    traces.pack(run, work)
+
+
 def test_pack_keeps_rejected_ranks_as_placeholders(tmp_path, monkeypatch):
     import transformers
 

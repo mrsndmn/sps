@@ -277,7 +277,7 @@ def pack(run, work):
     # as None so partition's `index >= limit` reserve routing sees the original
     # selection rank, exactly as prepare() skips rendering-failure rows.
     ordered = [
-        (domain, order, record)
+        (domain, order, slots[domain][order])
         for domain in corpus.DOMAINS
         for order in sorted(slots[domain])
         if slots[domain][order] is not None
