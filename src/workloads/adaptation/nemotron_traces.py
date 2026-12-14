@@ -1,0 +1,308 @@
+"""Generate greedy on-policy traces and pack them into the anchored slot-MTP corpus."""
+
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from data.instruct_data import group_id
+from workloads.adaptation import nemotron_corpus as corpus
+from workloads.evaluation.paper_benchmarks import digest, write_json
+
+RESERVED = ("<|", "<think>", "</think>")
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def acceptance(text, finish_reason):
+    """Rejection reason for a generated answer, or None when accepted (A10)."""
+    if finish_reason != "stop":
+        return "truncated"
+    if not text.strip() or any(mark in text for mark in RESERVED):
+        return "empty_or_malformed"
+    return None
+
+
+def _prompt_text(tokenizer, messages):
+    """The non-thinking rendering of the prompt with the assistant header open."""
+    return tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+    )
+
+
+def _download(data):
+    from huggingface_hub import hf_hub_download
+
+    return {
+        domain: [
+            hf_hub_download(data.dataset, name, repo_type="dataset", revision=data.revision)
+            for name in data.files
+            if Path(name).name.startswith(domain + "-")
+        ]
+        for domain in corpus.DOMAINS
+    }
+
+
+def select_split(data, work):
+    """Run the corpus selection once and write prompt files as contiguous shards."""
+    work = Path(work)
+    files = _download(data)
+    chosen = {}
+    rejected = Counter()
+    for domain, limit in zip(corpus.DOMAINS, data.limits, strict=True):
+        extra = data.reserve if domain == "chat" else 0
+        chosen[domain], counts = corpus.select(
+            corpus.conversations(files[domain]), limit + extra, data.hash_salt
+        )
+        rejected.update(counts)
+    items = [
+        (domain, item) for domain in corpus.DOMAINS for item in chosen[domain]
+    ]
+    per = (len(items) + data.shards - 1) // data.shards
+    slices = [items[index * per : (index + 1) * per] for index in range(data.shards)]
+    prompts_per_shard = []
+    for index, part in enumerate(slices):
+        path = work / f"shard-{index}.jsonl"
+        with path.open("w") as stream:
+            for domain, item in part:
+                stream.write(
+                    json.dumps(
+                        {
+                            "uuid": item.uuid,
+                            "domain": domain,
+                            "messages": item.messages[:-1],
+                        }
+                    )
+                    + "\n"
+                )
+        prompts_per_shard.append(len(part))
+    write_json(
+        work / "selection.json",
+        dict(
+            dataset=data.dataset,
+            revision=data.revision,
+            shards=data.shards,
+            selected={domain: len(chosen[domain]) for domain in corpus.DOMAINS},
+            prompts_per_shard=prompts_per_shard,
+            rejected=dict(rejected),
+        ),
+    )
+
+
+def generate(shard, work):
+    """Generate greedy traces for one prompt shard and write its record file."""
+    from transformers import AutoTokenizer
+    from vllm import LLM, SamplingParams
+
+    work = Path(work)
+    tokenizer = AutoTokenizer.from_pretrained(shard.snapshot)
+    eos = tokenizer.eos_token_id
+    prompts = [json.loads(line) for line in shard.prompts.open()]
+    out_file = work / "records.jsonl"
+    done = {json.loads(line)["uuid"] for line in out_file.open()} if out_file.exists() else set()
+    todo = [prompt for prompt in prompts if prompt["uuid"] not in done]
+    if not todo:
+        write_json(work / "done.json", {"shard": shard.index, "records": len(prompts)})
+        return
+
+    engine = LLM(
+        model=str(shard.snapshot),
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=shard.context,
+        max_num_seqs=shard.concurrency,
+        gpu_memory_utilization=0.9,
+    )
+    records = []
+    ready = []
+    for prompt in todo:
+        text = _prompt_text(tokenizer, prompt["messages"])
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        sha = _sha256(text)
+        if len(ids) >= shard.context:
+            records.append(
+                dict(
+                    uuid=prompt["uuid"],
+                    domain=prompt["domain"],
+                    prompt_sha256=sha,
+                    finish_reason=None,
+                    rejected="no_generation_room",
+                )
+            )
+        else:
+            ready.append((prompt, ids, sha))
+    if ready:
+        params = [
+            SamplingParams(
+                temperature=0,
+                max_tokens=shard.context - len(ids),
+                stop_token_ids=[eos],
+            )
+            for _, ids, _ in ready
+        ]
+        outputs = engine.generate(
+            [{"prompt_token_ids": ids} for _, ids, _ in ready], params, use_tqdm=False
+        )
+        for (prompt, ids, sha), response in zip(ready, outputs, strict=True):
+            out, = response.outputs
+            token_ids = list(out.token_ids)
+            if token_ids and token_ids[-1] == eos:
+                token_ids = token_ids[:-1]
+            text = tokenizer.decode(token_ids, skip_special_tokens=False)
+            record = dict(
+                uuid=prompt["uuid"],
+                domain=prompt["domain"],
+                prompt_sha256=sha,
+                finish_reason=out.finish_reason,
+                rejected=acceptance(text, out.finish_reason),
+            )
+            if record["rejected"] is None:
+                record["messages"] = prompt["messages"] + [
+                    {"role": "assistant", "content": text}
+                ]
+            records.append(record)
+
+    with out_file.open("a") as stream:
+        for record in records:
+            stream.write(json.dumps(record) + "\n")
+    rejected = Counter(r["rejected"] for r in records if r["rejected"])
+    write_json(
+        work / "done.json",
+        dict(shard=shard.index, records=len(prompts), rejected=dict(rejected)),
+    )
+
+
+def _percentiles(lengths):
+    if not lengths:
+        return dict(count=0)
+    array = np.asarray(lengths, dtype=np.float64)
+    return dict(
+        count=len(array),
+        min=float(array.min()),
+        p25=float(np.percentile(array, 25)),
+        median=float(np.percentile(array, 50)),
+        p75=float(np.percentile(array, 75)),
+        max=float(array.max()),
+    )
+
+
+def pack(run, work):
+    """Pack the accepted traces into the same corpus format as `prepare()`."""
+    from transformers import AutoTokenizer
+
+    work = Path(work)
+    tokenizer = AutoTokenizer.from_pretrained(run.snapshot)
+
+    per_domain = {
+        domain: {"total": 0, "rejected": Counter(), "lengths": []}
+        for domain in corpus.DOMAINS
+    }
+    by_domain = {domain: [] for domain in corpus.DOMAINS}
+    for index in range(run.shards):
+        path = run.root / "traces" / f"shard-{index}" / "records.jsonl"
+        for line in path.open():
+            record = json.loads(line)
+            domain = record["domain"]
+            per_domain[domain]["total"] += 1
+            if record["rejected"] is not None:
+                per_domain[domain]["rejected"][record["rejected"]] += 1
+            else:
+                by_domain[domain].append(record)
+
+    items = []
+    for domain in corpus.DOMAINS:
+        for record in by_domain[domain]:
+            prompt_text = _prompt_text(tokenizer, record["messages"][:-1])
+            if _sha256(prompt_text) != record["prompt_sha256"]:
+                raise ValueError(f"Prompt mismatch for {record['uuid']}")
+            items.append((domain, group_id(record["messages"]), record))
+
+    encoded = corpus.encode_all(
+        tokenizer,
+        [SimpleNamespace(messages=record["messages"]) for _, _, record in items],
+        run.workers,
+    )
+    chosen = {domain: [] for domain in corpus.DOMAINS}
+    encoded_flat = []
+    for (domain, group, record), row in zip(items, encoded, strict=True):
+        if row is None:
+            raise ValueError(f"Rendering failed for {record['uuid']}")
+        ids, mask = row
+        if not mask.any():
+            raise ValueError(f"Empty assistant mask for {record['uuid']}")
+        chosen[domain].append(SimpleNamespace(group=group, uuid=record["uuid"]))
+        encoded_flat.append((ids, mask))
+        per_domain[domain]["lengths"].append(int(mask.sum()))
+
+    pools, reserve = corpus.partition(run, chosen, encoded_flat)
+    needed = run.train_rows * run.context
+    available = sum(len(ids) for rows in pools["train"].values() for ids, _ in rows)
+    topup = 0
+    while available < needed and reserve:
+        row = reserve.popleft()
+        pools["train"]["chat"].append(row)
+        available += len(row[0])
+        topup += 1
+
+    packed = {
+        split: corpus.pack(
+            corpus.balanced(pools[split][domain] for domain in corpus.DOMAINS),
+            run.context,
+            run.train_rows if split == "train" else run.holdout_rows,
+        )
+        for split in corpus.SPLITS
+    }
+    sizes = {
+        f"{split}{suffix}": corpus.write_rows(work / f"{split}{suffix}.bin", rows, index, dtype)
+        for split, rows in packed.items()
+        for suffix, index, dtype in (("", 0, np.uint32), (".mask", 1, np.uint8))
+    }
+    truncated_share = {
+        domain: per_domain[domain]["rejected"]["truncated"] / max(1, per_domain[domain]["total"])
+        for domain in corpus.DOMAINS
+    }
+    manifest = dict(
+        dataset=run.dataset,
+        revision=run.revision,
+        model=str(run.snapshot),
+        template=hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
+        context=run.context,
+        train_rows=run.train_rows,
+        holdout_rows=run.holdout_rows,
+        limits=dict(zip(corpus.DOMAINS, run.limits, strict=True)),
+        reserve=run.reserve,
+        topup=topup,
+        shortfall_tokens=max(0, needed - available),
+        conversations={
+            split: {domain: len(rows) for domain, rows in by_domain.items()}
+            for split, by_domain in pools.items()
+        },
+        tokens={
+            split: {
+                domain: int(sum(len(ids) for ids, _ in rows))
+                for domain, rows in by_domain.items()
+            }
+            for split, by_domain in pools.items()
+        },
+        rows={split: len(rows) for split, rows in packed.items()},
+        sizes=sizes,
+        train_assistant_tokens=int(
+            sum(int(np.frombuffer(mask, dtype=np.uint8).sum()) for _, mask in packed["train"])
+        ),
+        rejected={reason: int(count) for reason, count in sum(
+            (per_domain[domain]["rejected"] for domain in corpus.DOMAINS), Counter()
+        ).items()},
+        truncated_share=truncated_share,
+        response_lengths={
+            domain: _percentiles(per_domain[domain]["lengths"])
+            for domain in corpus.DOMAINS
+        },
+        sha256={name: digest(work / f"{name}.bin") for name in sizes},
+    )
+    write_json(work / "manifest.json", manifest)
+    return manifest

@@ -12,6 +12,7 @@ FAMILIES = {
     "qwen-slot": "qwen_slot:SlotRun",
     "qwen-slot-mtp": "qwen_slot_mtp:SlotMTPRun",
     "qwen-slot-orthrus": "qwen_slot_orthrus:SlotOrthrusRun",
+    "qwen-slot-onpolicy": "qwen_slot_onpolicy:QwenSlotOnpolicy",
     "sps-xl-anchors": "sps_xl_anchors:DraftProbe",
     "qwen3-instruct-spec-bench": "spec_bench:SpecBenchEval",
     **dict.fromkeys(WORKER_SCRIPTS, "shared"),

@@ -1,0 +1,285 @@
+"""Configuration shape, shard assignment, acceptance rule and pack invariants."""
+
+from collections import Counter
+from dataclasses import replace
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+from experiments.qwen_slot_onpolicy import QwenSlotOnpolicy, TracePack, TraceSelect, TraceShard
+from orchestration.named.registry import family_runs
+from workloads.adaptation import nemotron_corpus as corpus
+from workloads.adaptation import nemotron_traces as traces
+from workloads.evaluation.paper_benchmarks import digest
+
+
+def turn(role, content):
+    return {"role": role, "content": content}
+
+
+REPO = Path(__file__).resolve().parents[1]
+SUITE = "ar-sps-qwen3-1.7b-instruct"
+
+
+def preview(*args, env=None):
+    out = subprocess.check_output(
+        [sys.executable, *args], text=True, env=env, cwd=REPO, stderr=subprocess.DEVNULL
+    )
+    return json.loads(out[out.index("{") :])
+
+
+def _cli_module():
+    path = REPO / "scripts/adaptation/qwen_slot_onpolicy.py"
+    spec = importlib.util.spec_from_file_location("qwen_slot_onpolicy_cli", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Characters:
+    """Tokenizer stand-in: one token per character and the non-thinking Qwen3 rendering."""
+
+    chat_template = "characters"
+
+    def apply_chat_template(
+        self, messages, tokenize=False, add_generation_prompt=False, enable_thinking=False
+    ):
+        text, last = "", len(messages) - 1
+        for index, message in enumerate(messages):
+            body = message["content"]
+            if message["role"] == "assistant" and index == last:
+                body = corpus.EMPTY_THINKING + body
+            text += f"<|im_start|>{message['role']}\n{body}<|im_end|>\n"
+        return text
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        assert not add_special_tokens and return_offsets_mapping
+        return dict(
+            input_ids=list(range(len(text))),
+            offset_mapping=[(index, index + 1) for index in range(len(text))],
+        )
+
+
+def test_configuration_shape_and_selection_imports():
+    configs = QwenSlotOnpolicy.experiment_configs()
+    assert [type(run) for run in configs] == [
+        TraceSelect,
+        *([TraceShard] * 8),
+        TracePack,
+    ]
+    assert {run.name for run in configs} == {"select", "pack", *[f"shard-{i}" for i in range(8)]}
+    select = configs[0]
+    assert select.limits == (200_000, 200_000, 175_000)
+    assert select.reserve == 400_000
+    assert select.hash_salt == "orthrus-qwen3-1.7b-selection"
+    assert select.output.name == "prompts"
+    assert select.dataset == "nvidia/Nemotron-Post-Training-Dataset-v2"
+    # The on-policy prompts reuse the corpus selection salts and limits verbatim.
+    assert configs[0].limits == TracePack().limits
+    assert configs[0].hash_salt == "orthrus-qwen3-1.7b-selection"
+    assert TracePack().train_rows * TracePack().context == 966_557_696
+    assert TraceShard(3).name == "shard-3"
+    assert TraceShard(3).output.name == "shard-3"
+
+
+def test_named_launcher_wires_every_phase():
+    launches = {run.name: run for run in family_runs("qwen-slot-onpolicy").values()}
+    assert set(launches) == {"select", "pack", *[f"shard-{i}" for i in range(8)]}
+    assert launches["select"].phase == "select"
+    assert launches["select"].script == "scripts/adaptation/qwen_slot_onpolicy.py"
+    assert launches["select"].args == ("select", "select")
+    assert launches["pack"].args == ("pack", "pack")
+
+
+def test_acceptance_rule():
+    assert traces.acceptance("answer", "stop") is None
+    assert traces.acceptance("answer", "length") == "truncated"
+    assert traces.acceptance("", "stop") == "empty_or_malformed"
+    assert traces.acceptance("   ", "stop") == "empty_or_malformed"
+    assert traces.acceptance("<think>no</think>", "stop") == "empty_or_malformed"
+    assert traces.acceptance("has <| marker", "stop") == "empty_or_malformed"
+
+
+def test_select_split_writes_contiguous_shards(tmp_path, monkeypatch):
+    from workloads.adaptation.nemotron_corpus import Selected
+
+    monkeypatch.setattr(traces, "_download", lambda data: {d: [] for d in corpus.DOMAINS})
+    monkeypatch.setattr(corpus, "conversations", lambda paths: iter(()))
+    calls = []
+
+    def fake_select(items, limit, salt):
+        domain = corpus.DOMAINS[len(calls)]
+        calls.append(domain)
+        return [
+            Selected(0, i, f"{domain}-{i}", [turn("user", f"Q{i}"), turn("assistant", f"A{i}")], f"g-{i}")
+            for i in range(limit)
+        ], Counter()
+
+    monkeypatch.setattr(corpus, "select", fake_select)
+    data = replace(TraceSelect(), limits=(3, 2, 1), reserve=2, shards=4)
+    work = tmp_path / "traces" / "prompts"
+    work.mkdir(parents=True)
+    traces.select_split(data, work)
+
+    assert calls == ["chat", "math", "code"]
+    selection = json.loads((work / "selection.json").read_text())
+    assert selection["selected"] == {"chat": 5, "math": 2, "code": 1}
+    assert selection["prompts_per_shard"] == [2, 2, 2, 2]
+    expected = {
+        0: [("chat", "chat-0"), ("chat", "chat-1")],
+        1: [("chat", "chat-2"), ("chat", "chat-3")],
+        2: [("chat", "chat-4"), ("math", "math-0")],
+        3: [("math", "math-1"), ("code", "code-0")],
+    }
+    for index, rows in expected.items():
+        lines = [json.loads(line) for line in (work / f"shard-{index}.jsonl").open()]
+        assert [(row["domain"], row["uuid"]) for row in lines] == rows
+        assert all(row["messages"] == [turn("user", f"Q{row['uuid'].split('-')[1]}")] for row in lines)
+
+
+def _write_records(root, index, records):
+    directory = root / "traces" / f"shard-{index}"
+    directory.mkdir(parents=True)
+    (directory / "records.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records)
+    )
+    (directory / "done.json").write_text("{}")
+
+
+def _serial_encode(tokenizer, items, workers):
+    return [corpus.encode(tokenizer, item.messages) for item in items]
+
+
+def test_pack_verifies_prompt_and_writes_the_corpus(tmp_path, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(TracePack, "root", tmp_path)
+    tokenizer = Characters()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(corpus, "encode_all", _serial_encode)
+
+    records = []
+    for i in range(6):
+        messages = [turn("user", "Q" * 20 + str(i)), turn("assistant", "A" * 20 + str(i))]
+        prompt_text = tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        records.append(
+            dict(
+                uuid=f"u{i}",
+                domain="chat",
+                prompt_sha256=traces._sha256(prompt_text),
+                finish_reason="stop",
+                rejected=None,
+                messages=messages,
+            )
+        )
+    _write_records(tmp_path, 0, records)
+
+    run = replace(
+        TracePack(),
+        shards=1,
+        limits=(6, 0, 0),
+        reserve=0,
+        context=16,
+        train_rows=2,
+        holdout_rows=1,
+        train_fraction=0.5,
+        val_boundary=0.75,
+    )
+    work = tmp_path / "data-onpolicy"
+    work.mkdir(parents=True)
+    manifest = traces.pack(run, work)
+
+    for split in corpus.SPLITS:
+        token_bytes = (work / f"{split}.bin").stat().st_size
+        mask_bytes = (work / f"{split}.mask.bin").stat().st_size
+        assert token_bytes == 4 * mask_bytes
+        assert token_bytes % (4 * run.context) == 0
+        assert manifest["sha256"][split] == digest(work / f"{split}.bin")
+        assert manifest["sha256"][f"{split}.mask"] == digest(work / f"{split}.mask.bin")
+    assert manifest["rows"]["train"] == 2
+    assert manifest["shortfall_tokens"] == 0
+    assert manifest["rejected"] == {}
+    assert manifest["response_lengths"]["chat"]["count"] == 6
+
+
+def test_pack_rejects_a_prompt_mismatch(tmp_path, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(TracePack, "root", tmp_path)
+    tokenizer = Characters()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(corpus, "encode_all", _serial_encode)
+
+    messages = [turn("user", "Q" * 20), turn("assistant", "A" * 20)]
+    records = [
+        dict(
+            uuid="u0",
+            domain="chat",
+            prompt_sha256="deadbeef",
+            finish_reason="stop",
+            rejected=None,
+            messages=messages,
+        )
+    ]
+    _write_records(tmp_path, 0, records)
+    run = replace(TracePack(), shards=1, limits=(1, 0, 0), reserve=0, context=16)
+    work = tmp_path / "data-onpolicy"
+    work.mkdir(parents=True)
+    with pytest.raises(ValueError, match="Prompt mismatch"):
+        traces.pack(run, work)
+
+
+@pytest.mark.parametrize(
+    "name,phase,action",
+    [
+        ("select", "select", "select"),
+        ("shard-0", "trace", "generate"),
+        ("pack", "pack", "pack"),
+    ],
+)
+def test_native_preview_matches_the_named_launcher(name, phase, action):
+    native = preview(
+        "scripts/adaptation/qwen_slot_onpolicy.py",
+        name,
+        phase,
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    named = preview(
+        "scripts/run_train_jobs.py",
+        "--experiment",
+        f"qwen-slot-onpolicy/{name}",
+        "--phase",
+        phase,
+        "--dry",
+    )
+    assert native == named
+    payload = native["payload"]
+    assert payload["instance_type"] == "a100.1gpu"
+    assert payload["env_variables"]["HF_HUB_DISABLE_XET"] == "1"
+    outputs = {(run.name, run.phase): run.output for run in QwenSlotOnpolicy.experiment_configs()}
+    assert native["output_dir"] == str(outputs[name, phase])
+    command = shlex.split(shlex.split(payload["script"])[-1])
+    worker_args = command[command.index("scripts/adaptation/qwen_slot_onpolicy.py") + 1 :]
+    assert worker_args == [name, phase, "--worker", action]
+
+
+def test_requirements_gate_phases():
+    cli = _cli_module()
+    runs = {(run.name, run.phase): run for run in QwenSlotOnpolicy.experiment_configs()}
+    select = runs[("select", "select")]
+    shard0 = runs[("shard-0", "trace")]
+    pack = runs[("pack", "pack")]
+    assert cli.requirements(select, runs) == []
+    assert cli.requirements(shard0, runs) == [(select.output, "selection.json")]
+    assert cli.requirements(pack, runs) == [
+        (runs[(f"shard-{index}", "trace")].output, "done.json") for index in range(8)
+    ]
