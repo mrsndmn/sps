@@ -14,9 +14,10 @@ contiguous per-shard prompt files), eight `TraceShard` vLLM generation jobs and 
 `TracePack` job. Workers live in `src/workloads/adaptation/nemotron_traces.py`.
 
 Training function: `workloads.adaptation.qwen_slot_orthrus.train`, run by
-`OnpolicyShort` on the 16-GPU short phase. `BaselineShortEval` cross-evaluates the
-off-policy short checkpoint on both held-out sets with
-`workloads.adaptation.qwen_slot_orthrus.evaluate_checkpoint`.
+`OnpolicyShort` on the 16-GPU short phase and `OnpolicyTrain` on the full
+equal-compute phase (7 374 steps, 2.45 epochs over the on-policy corpus).
+`BaselineShortEval` cross-evaluates the off-policy short checkpoint on both
+held-out sets with `workloads.adaptation.qwen_slot_orthrus.evaluate_checkpoint`.
 
 ## Results
 
@@ -55,3 +56,5 @@ rather than replaces.
 - 2026-12-14: added the `OnpolicyShort` 16-GPU short phase and `BaselineShortEval`
   cross-evaluation phase; both validation sets are scored at every milestone.
 - 2026-12-15: recorded the on-policy and off-policy short cross-evaluation.
+- 2026-12-15: added `OnpolicyTrain`, the full 7 374-step phase at the same budget
+  as the off-policy baseline.

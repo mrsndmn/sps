@@ -14,6 +14,7 @@ from experiments.environment import PYTHON
 from experiments.qwen_slot_onpolicy import (
     BaselineShortEval,
     OnpolicyShort,
+    OnpolicyTrain,
     QwenSlotOnpolicy,
     TracePack,
     TraceSelect,
@@ -28,7 +29,7 @@ def requirements(run, runs):
         return []
     if isinstance(run, TraceShard):
         return [(runs[("select", "select")].output, "selection.json")]
-    if isinstance(run, (OnpolicyShort, BaselineShortEval)):
+    if isinstance(run, (OnpolicyShort, OnpolicyTrain, BaselineShortEval)):
         needed = [(runs[("pack", "pack")].output, "manifest.json")]
         if isinstance(run, BaselineShortEval):
             needed.append((run.checkpoint.parent, run.checkpoint.name))
@@ -52,7 +53,7 @@ def launch_body(run, stage):
     from orchestration import mlspace_launch as jobs
     from experiments.job_payload import training_payload
 
-    if isinstance(run, OnpolicyShort):
+    if isinstance(run, (OnpolicyShort, OnpolicyTrain)):
         return training_payload(jobs, run, stage, "qwen-slot-onpolicy")
     body = jobs.payload(
         "eval" if isinstance(run, BaselineShortEval) else "train",
@@ -99,7 +100,7 @@ def main():
         if os.environ["SPS_JOB_OUTPUT"] != str(run.output):
             raise ValueError("Wrong worker output")
         work = Path(os.environ["SPS_JOB_WORK"])
-        if isinstance(run, OnpolicyShort):
+        if isinstance(run, (OnpolicyShort, OnpolicyTrain)):
             from workloads.adaptation.qwen_slot_orthrus import train
 
             return train(run, work)
@@ -126,7 +127,7 @@ def main():
     for folder, marker in requirements(run, runs):
         if not (folder / marker).is_file():
             raise RuntimeError(f"Missing {marker} in {folder}")
-    if isinstance(run, OnpolicyShort):
+    if isinstance(run, (OnpolicyShort, OnpolicyTrain)):
         check_onpolicy_corpus(run)
     with jobs.submission_lock():
         receipt = jobs.SubmissionBatch(commit).submit(

@@ -124,9 +124,7 @@ class TracePack:
 
 
 @dataclass(frozen=True)
-class OnpolicyShort:
-    """Short run of the Orthrus-recipe drafter on the on-policy corpus."""
-
+class _OnpolicyTraining:
     config: str = CONFIG
     phase: str = "short"
     gpus: int = 16
@@ -189,6 +187,22 @@ class OnpolicyShort:
 
 
 @dataclass(frozen=True)
+class OnpolicyShort(_OnpolicyTraining):
+    """Short run of the Orthrus-recipe drafter on the on-policy corpus."""
+
+
+@dataclass(frozen=True)
+class OnpolicyTrain(_OnpolicyTraining):
+    """Full equal-compute run on the on-policy corpus (2.45 epochs)."""
+
+    phase: str = "train"
+    steps: int = 7374
+    interval: int = 1000
+    epochs: int = 3
+    timeout_hours: float = 96.0
+
+
+@dataclass(frozen=True)
 class BaselineShortEval:
     """Cross-evaluation of the off-policy short checkpoint on the on-policy rows."""
 
@@ -246,6 +260,7 @@ class QwenSlotOnpolicy:
             *(TraceShard(index) for index in range(SHARDS)),
             TracePack(),
             OnpolicyShort(),
+            OnpolicyTrain(),
             BaselineShortEval(),
         ]
 

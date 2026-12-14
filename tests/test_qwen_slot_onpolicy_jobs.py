@@ -17,6 +17,7 @@ from experiments.qwen_slot_onpolicy import (
     ONPOLICY_DATA_SHA,
     BaselineShortEval,
     OnpolicyShort,
+    OnpolicyTrain,
     QwenSlotOnpolicy,
     TracePack,
     TraceSelect,
@@ -82,6 +83,7 @@ def test_configuration_shape_and_selection_imports():
         *([TraceShard] * 8),
         TracePack,
         OnpolicyShort,
+        OnpolicyTrain,
         BaselineShortEval,
     ]
     assert {run.name for run in configs} == {
@@ -103,7 +105,15 @@ def test_configuration_shape_and_selection_imports():
     assert short.evaluation_sets[1][1].name == "data"
     assert short.output.name == "short"
     assert (short.embeddings, short.mask, short.trainable) == ("distinct", "causal", "qkv")
-    baseline = configs[11]
+    full = configs[11]
+    assert isinstance(full, OnpolicyTrain)
+    assert (full.config, full.phase, full.nodes, full.gpus, full.steps) == (
+        "distinct_causal", "train", 4, 16, 7374
+    )
+    assert (full.interval, full.epochs, full.timeout_hours) == (1000, 3, 96.0)
+    assert full.steps * full.batch <= full.epochs * 385_882
+    assert full.output.name == "train"
+    baseline = configs[12]
     assert isinstance(baseline, BaselineShortEval)
     assert baseline.checkpoint.name == "final.pt"
     assert baseline.checkpoint.parent.name == "short"
@@ -124,22 +134,21 @@ def test_configuration_shape_and_selection_imports():
 
 
 def test_named_launcher_wires_every_phase():
-    launches = {run.name: run for run in family_runs("qwen-slot-onpolicy").values()}
+    launches = {(run.name, run.phase): run for run in family_runs("qwen-slot-onpolicy").values()}
     assert set(launches) == {
-        "select",
-        "pack",
-        "distinct_causal",
-        "baseline-short",
-        *[f"shard-{i}" for i in range(8)],
+        ("select", "select"),
+        ("pack", "pack"),
+        ("distinct_causal", "short"),
+        ("distinct_causal", "train"),
+        ("baseline-short", "eval"),
+        *((f"shard-{i}", "trace") for i in range(8)),
     }
-    assert launches["select"].phase == "select"
-    assert launches["select"].script == "scripts/adaptation/qwen_slot_onpolicy.py"
-    assert launches["select"].args == ("select", "select")
-    assert launches["pack"].args == ("pack", "pack")
-    assert launches["distinct_causal"].phase == "short"
-    assert launches["distinct_causal"].args == ("distinct_causal", "short")
-    assert launches["baseline-short"].phase == "eval"
-    assert launches["baseline-short"].args == ("baseline-short", "eval")
+    assert launches["select", "select"].script == "scripts/adaptation/qwen_slot_onpolicy.py"
+    assert launches["select", "select"].args == ("select", "select")
+    assert launches["pack", "pack"].args == ("pack", "pack")
+    assert launches["distinct_causal", "short"].args == ("distinct_causal", "short")
+    assert launches["distinct_causal", "train"].args == ("distinct_causal", "train")
+    assert launches["baseline-short", "eval"].args == ("baseline-short", "eval")
 
 
 def test_acceptance_rule():
@@ -414,8 +423,10 @@ def test_requirements_gate_phases():
         (runs[(f"shard-{index}", "trace")].output, "done.json") for index in range(8)
     ]
     short = runs[("distinct_causal", "short")]
+    full = runs[("distinct_causal", "train")]
     baseline = runs[("baseline-short", "eval")]
     assert cli.requirements(short, runs) == [(pack.output, "manifest.json")]
+    assert cli.requirements(full, runs) == [(pack.output, "manifest.json")]
     assert cli.requirements(baseline, runs) == [
         (pack.output, "manifest.json"),
         (baseline.checkpoint.parent, "final.pt"),
@@ -464,6 +475,19 @@ def test_short_preview_is_multi_node_and_baseline_eval_is_single_gpu():
     assert native["output_dir"] == str(OnpolicyShort().output)
     command = shlex.split(shlex.split(payload["script"])[-1])
     assert command[-4:] == ["distinct_causal", "short", "--worker", "train"]
+
+    full = preview(
+        "scripts/adaptation/qwen_slot_onpolicy.py",
+        "distinct_causal",
+        "train",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    assert full["payload"]["instance_type"] == "a100.4gpu"
+    assert (full["payload"]["n_workers"], full["payload"]["processes_per_worker"]) == (4, 4)
+    assert full["output_dir"] == str(OnpolicyTrain().output)
+    command = shlex.split(shlex.split(full["payload"]["script"])[-1])
+    assert command[-4:] == ["distinct_causal", "train", "--worker", "train"]
 
     baseline = preview(
         "scripts/adaptation/qwen_slot_onpolicy.py",
