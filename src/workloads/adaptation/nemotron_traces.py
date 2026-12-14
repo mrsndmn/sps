@@ -13,6 +13,7 @@ from workloads.adaptation import nemotron_corpus as corpus
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
 RESERVED = ("<|", "<think>", "</think>")
+GENERATE_BATCH = 4096
 
 
 def _sha256(text):
@@ -61,7 +62,9 @@ def select_split(data, work):
         )
         rejected.update(counts)
     items = [
-        (domain, item) for domain in corpus.DOMAINS for item in chosen[domain]
+        (domain, order, item)
+        for domain in corpus.DOMAINS
+        for order, item in enumerate(chosen[domain])
     ]
     per = (len(items) + data.shards - 1) // data.shards
     slices = [items[index * per : (index + 1) * per] for index in range(data.shards)]
@@ -69,12 +72,13 @@ def select_split(data, work):
     for index, part in enumerate(slices):
         path = work / f"shard-{index}.jsonl"
         with path.open("w") as stream:
-            for domain, item in part:
+            for domain, order, item in part:
                 stream.write(
                     json.dumps(
                         {
                             "uuid": item.uuid,
                             "domain": domain,
+                            "order": order,
                             "messages": item.messages[:-1],
                         }
                     )
@@ -106,6 +110,18 @@ def _stop_ids(tokenizer, snapshot):
     return [tokenizer.eos_token_id]
 
 
+def _rejected_counts(path):
+    """Rejection reasons across the whole record file, including resumed writes."""
+    if not path.exists():
+        return {}
+    counts = Counter()
+    for line in path.open():
+        record = json.loads(line)
+        if record.get("rejected"):
+            counts[record["rejected"]] += 1
+    return dict(counts)
+
+
 def generate(shard, work):
     """Generate greedy traces for one prompt shard and write its record file."""
     from transformers import AutoTokenizer
@@ -119,73 +135,79 @@ def generate(shard, work):
     todo = [prompt for prompt in prompts if prompt["uuid"] not in done]
     if not todo:
         out_file.touch()
-        write_json(work / "done.json", {"shard": shard.index, "records": len(prompts)})
+        write_json(
+            work / "done.json",
+            dict(shard=shard.index, records=len(prompts), rejected=_rejected_counts(out_file)),
+        )
         return
 
-    records = {}
-    ready = []
-    for prompt in todo:
-        text = _prompt_text(tokenizer, prompt["messages"])
-        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-        sha = _sha256(text)
-        if len(ids) >= shard.context:
-            records[prompt["uuid"]] = dict(
-                uuid=prompt["uuid"],
-                domain=prompt["domain"],
-                prompt_sha256=sha,
-                finish_reason=None,
-                rejected="no_generation_room",
-            )
-        else:
-            ready.append((prompt, ids, sha))
-    if ready:
-        from vllm import LLM, SamplingParams
+    from vllm import LLM, SamplingParams
 
-        engine = LLM(
-            model=str(shard.snapshot),
-            dtype="bfloat16",
-            enforce_eager=True,
-            max_model_len=shard.context,
-            max_num_seqs=shard.concurrency,
-            gpu_memory_utilization=0.9,
-        )
-        params = [
-            SamplingParams(
-                temperature=0,
-                max_tokens=shard.context - len(ids),
-                stop_token_ids=stop_ids,
+    engine = LLM(
+        model=str(shard.snapshot),
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=shard.context,
+        max_num_seqs=shard.concurrency,
+        gpu_memory_utilization=0.9,
+    )
+    for start in range(0, len(todo), GENERATE_BATCH):
+        batch = todo[start : start + GENERATE_BATCH]
+        records = {}
+        ready = []
+        for prompt in batch:
+            text = _prompt_text(tokenizer, prompt["messages"])
+            ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+            sha = _sha256(text)
+            if len(ids) >= shard.context:
+                records[prompt["uuid"]] = dict(
+                    uuid=prompt["uuid"],
+                    domain=prompt["domain"],
+                    order=prompt["order"],
+                    prompt_sha256=sha,
+                    finish_reason=None,
+                    rejected="no_generation_room",
+                )
+            else:
+                ready.append((prompt, ids, sha))
+        if ready:
+            params = [
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=shard.context - len(ids),
+                    stop_token_ids=stop_ids,
+                )
+                for _, ids, _ in ready
+            ]
+            outputs = engine.generate(
+                [{"prompt_token_ids": ids} for _, ids, _ in ready], params, use_tqdm=False
             )
-            for _, ids, _ in ready
-        ]
-        outputs = engine.generate(
-            [{"prompt_token_ids": ids} for _, ids, _ in ready], params, use_tqdm=False
-        )
-        for (prompt, ids, sha), response in zip(ready, outputs, strict=True):
-            out, = response.outputs
-            token_ids = list(out.token_ids)
-            if token_ids and token_ids[-1] in stop_ids:
-                token_ids = token_ids[:-1]
-            text = tokenizer.decode(token_ids, skip_special_tokens=False).strip()
-            record = dict(
-                uuid=prompt["uuid"],
-                domain=prompt["domain"],
-                prompt_sha256=sha,
-                finish_reason=out.finish_reason,
-                rejected=acceptance(text, out.finish_reason),
-            )
-            if record["rejected"] is None:
-                record["messages"] = prompt["messages"] + [
-                    {"role": "assistant", "content": text}
-                ]
-            records[prompt["uuid"]] = record
-
-    with out_file.open("a") as stream:
-        for prompt in todo:
-            stream.write(json.dumps(records[prompt["uuid"]]) + "\n")
-    rejected = Counter(r["rejected"] for r in records.values() if r["rejected"])
+            for (prompt, ids, sha), response in zip(ready, outputs, strict=True):
+                out, = response.outputs
+                token_ids = list(out.token_ids)
+                if token_ids and token_ids[-1] in stop_ids:
+                    token_ids = token_ids[:-1]
+                text = tokenizer.decode(token_ids, skip_special_tokens=False).lstrip("\n")
+                record = dict(
+                    uuid=prompt["uuid"],
+                    domain=prompt["domain"],
+                    order=prompt["order"],
+                    prompt_sha256=sha,
+                    finish_reason=out.finish_reason,
+                    rejected=acceptance(text, out.finish_reason),
+                    generated_ids=token_ids,
+                )
+                if record["rejected"] is None:
+                    record["messages"] = prompt["messages"] + [
+                        {"role": "assistant", "content": text}
+                    ]
+                records[prompt["uuid"]] = record
+        with out_file.open("a") as stream:
+            for prompt in batch:
+                stream.write(json.dumps(records[prompt["uuid"]]) + "\n")
     write_json(
         work / "done.json",
-        dict(shard=shard.index, records=len(prompts), rejected=dict(rejected)),
+        dict(shard=shard.index, records=len(prompts), rejected=_rejected_counts(out_file)),
     )
 
 
@@ -214,7 +236,7 @@ def pack(run, work):
         domain: {"total": 0, "rejected": Counter(), "lengths": []}
         for domain in corpus.DOMAINS
     }
-    by_domain = {domain: [] for domain in corpus.DOMAINS}
+    slots = {domain: {} for domain in corpus.DOMAINS}
     for index in range(run.shards):
         path = run.root / "traces" / f"shard-{index}" / "records.jsonl"
         for line in path.open():
@@ -223,33 +245,51 @@ def pack(run, work):
             per_domain[domain]["total"] += 1
             if record["rejected"] is not None:
                 per_domain[domain]["rejected"][record["rejected"]] += 1
+                slots[domain][record["order"]] = None
             else:
-                by_domain[domain].append(record)
+                slots[domain][record["order"]] = record
 
-    items = []
-    for domain in corpus.DOMAINS:
-        for record in by_domain[domain]:
-            prompt_text = _prompt_text(tokenizer, record["messages"][:-1])
-            if _sha256(prompt_text) != record["prompt_sha256"]:
-                raise ValueError(f"Prompt mismatch for {record['uuid']}")
-            items.append((domain, group_id(record["messages"]), record))
-
+    # Accepted records in domain-major rank order; rejected ranks keep their slot
+    # as None so partition's `index >= limit` reserve routing sees the original
+    # selection rank, exactly as prepare() skips rendering-failure rows.
+    ordered = [
+        (domain, order, record)
+        for domain in corpus.DOMAINS
+        for order in sorted(slots[domain])
+        if slots[domain][order] is not None
+    ]
+    for _, _, record in ordered:
+        prompt_text = _prompt_text(tokenizer, record["messages"][:-1])
+        if _sha256(prompt_text) != record["prompt_sha256"]:
+            raise ValueError(f"Prompt mismatch for {record['uuid']}")
     encoded = corpus.encode_all(
         tokenizer,
-        [SimpleNamespace(messages=record["messages"]) for _, _, record in items],
+        [SimpleNamespace(messages=record["messages"]) for _, _, record in ordered],
         run.workers,
     )
+
     chosen = {domain: [] for domain in corpus.DOMAINS}
     encoded_flat = []
-    for (domain, group, record), row in zip(items, encoded, strict=True):
-        if row is None:
-            raise ValueError(f"Rendering failed for {record['uuid']}")
-        ids, mask = row
-        if not mask.any():
-            raise ValueError(f"Empty assistant mask for {record['uuid']}")
-        chosen[domain].append(SimpleNamespace(group=group, uuid=record["uuid"]))
-        encoded_flat.append((ids, mask))
-        per_domain[domain]["lengths"].append(int(mask.sum()))
+    enc_index = 0
+    for domain in corpus.DOMAINS:
+        for order in sorted(slots[domain]):
+            record = slots[domain][order]
+            if record is None:
+                chosen[domain].append(None)
+                encoded_flat.append(None)
+                continue
+            row = encoded[enc_index]
+            enc_index += 1
+            if row is None:
+                raise ValueError(f"Rendering failed for {record['uuid']}")
+            ids, mask = row
+            if not mask.any():
+                raise ValueError(f"Empty assistant mask for {record['uuid']}")
+            chosen[domain].append(
+                SimpleNamespace(group=group_id(record["messages"]), uuid=record["uuid"])
+            )
+            encoded_flat.append((ids, mask))
+            per_domain[domain]["lengths"].append(len(record["generated_ids"]))
 
     pools, reserve = corpus.partition(run, chosen, encoded_flat)
     needed = run.train_rows * run.context

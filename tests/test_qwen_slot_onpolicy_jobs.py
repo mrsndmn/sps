@@ -1,11 +1,12 @@
 """Configuration shape, shard assignment, acceptance rule and pack invariants."""
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import replace
 import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
@@ -174,9 +175,11 @@ def test_pack_verifies_prompt_and_writes_the_corpus(tmp_path, monkeypatch):
             dict(
                 uuid=f"u{i}",
                 domain="chat",
+                order=i,
                 prompt_sha256=traces._sha256(prompt_text),
                 finish_reason="stop",
                 rejected=None,
+                generated_ids=list(range(20)),
                 messages=messages,
             )
         )
@@ -223,9 +226,11 @@ def test_pack_rejects_a_prompt_mismatch(tmp_path, monkeypatch):
         dict(
             uuid="u0",
             domain="chat",
+            order=0,
             prompt_sha256="deadbeef",
             finish_reason="stop",
             rejected=None,
+            generated_ids=[65],
             messages=messages,
         )
     ]
@@ -235,6 +240,53 @@ def test_pack_rejects_a_prompt_mismatch(tmp_path, monkeypatch):
     work.mkdir(parents=True)
     with pytest.raises(ValueError, match="Prompt mismatch"):
         traces.pack(run, work)
+
+
+def test_pack_keeps_rejected_ranks_as_placeholders(tmp_path, monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(TracePack, "root", tmp_path)
+    tokenizer = Characters()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(corpus, "encode_all", _serial_encode)
+
+    records = []
+    for i in range(5):
+        messages = [turn("user", "Q" + str(i)), turn("assistant", "A" + str(i))]
+        prompt_text = tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        rejected = i == 1
+        records.append(
+            dict(
+                uuid=f"u{i}",
+                domain="chat",
+                order=i,
+                prompt_sha256=traces._sha256(prompt_text),
+                finish_reason="length" if rejected else "stop",
+                rejected="truncated" if rejected else None,
+                generated_ids=[65],
+                messages=messages,
+            )
+        )
+    _write_records(tmp_path, 0, records)
+
+    captured = {}
+
+    def fake_partition(data, chosen, encoded):
+        captured["chosen"] = chosen
+        return {split: {d: [] for d in corpus.DOMAINS} for split in corpus.SPLITS}, deque()
+
+    monkeypatch.setattr(corpus, "partition", fake_partition)
+    run = replace(TracePack(), shards=1, limits=(2, 0, 0), reserve=3, context=16, train_rows=1, holdout_rows=1)
+    work = tmp_path / "data-onpolicy"
+    work.mkdir(parents=True)
+    traces.pack(run, work)
+
+    chat = captured["chosen"]["chat"]
+    assert len(chat) == 5
+    assert chat[1] is None
+    assert all(chat[i] is not None for i in (0, 2, 3, 4))
 
 
 @pytest.mark.parametrize(
@@ -292,6 +344,42 @@ def test_stop_ids_reads_generation_config(tmp_path):
     tokenizer = type("Tok", (), {"eos_token_id": 151645})()
     assert traces._stop_ids(tokenizer, tmp_path) == [151643, 151645]
     assert traces._stop_ids(tokenizer, tmp_path / "missing") == [151645]
+
+
+def test_trace_shard_runs_on_the_pinned_runtime():
+    inner = shlex.split(
+        shlex.split(
+            preview(
+                "scripts/adaptation/qwen_slot_onpolicy.py",
+                "shard-0",
+                "trace",
+                "--dry",
+                env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+            )["payload"]["script"]
+        )[-1]
+    )
+    assert inner[0].endswith("/vllm-runtime/python")
+    for name, phase in (("select", "select"), ("pack", "pack")):
+        inner = shlex.split(
+            shlex.split(
+                preview(
+                    "scripts/adaptation/qwen_slot_onpolicy.py",
+                    name,
+                    phase,
+                    "--dry",
+                    env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+                )["payload"]["script"]
+            )[-1]
+        )
+        assert inner[0].endswith("/.venv/bin/python")
+
+
+def test_trace_shard_rejects_a_wrong_runtime_commit(tmp_path, monkeypatch):
+    monkeypatch.setattr(TraceShard, "runtime", tmp_path)
+    (tmp_path / "source-commit.txt").write_text("deadbeef")
+    monkeypatch.setattr(sys, "argv", ["qwen_slot_onpolicy.py", "shard-0", "trace", "--dry"])
+    with pytest.raises(RuntimeError, match="runtime revision"):
+        runpy.run_path(str(REPO / "scripts/adaptation/qwen_slot_onpolicy.py"), run_name="__main__")
 
 
 def test_generate_empty_shard_creates_empty_records_file(tmp_path, monkeypatch):
@@ -355,9 +443,9 @@ def test_generate_preserves_prompt_order(tmp_path, monkeypatch):
     prompts.mkdir(parents=True)
     context = 32
     rows = [
-        {"uuid": "u0", "domain": "chat", "messages": [turn("user", "Q")]},
-        {"uuid": "u1", "domain": "chat", "messages": [turn("user", "L" * context)]},
-        {"uuid": "u2", "domain": "chat", "messages": [turn("user", "Q2")]},
+        {"uuid": "u0", "domain": "chat", "order": 0, "messages": [turn("user", "Q")]},
+        {"uuid": "u1", "domain": "chat", "order": 1, "messages": [turn("user", "L" * context)]},
+        {"uuid": "u2", "domain": "chat", "order": 2, "messages": [turn("user", "Q2")]},
     ]
     (prompts / "shard-0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     work = tmp_path / "traces" / "shard-0"
