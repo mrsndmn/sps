@@ -15,7 +15,7 @@ from experiments.qwen_slot_orthrus import SlotOrthrusData
 
 ROOT = COMMON_ROOT / "qwen3-instruct-slot-onpolicy-v1"
 SHARDS = 8
-CONCURRENCY = 256
+CONCURRENCY = 512
 SCRIPT = "scripts/adaptation/qwen_slot_onpolicy.py"
 SUITE = "ar-sps-qwen3-1.7b-instruct"
 RUNTIME = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
