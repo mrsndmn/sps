@@ -346,6 +346,14 @@ def test_stop_ids_reads_generation_config(tmp_path):
     assert traces._stop_ids(tokenizer, tmp_path / "missing") == [151645]
 
 
+def test_load_records_drops_a_torn_trailing_line(tmp_path):
+    path = tmp_path / "records.jsonl"
+    good = {"uuid": "u0", "rejected": None}
+    path.write_text(json.dumps(good) + "\n" + '{"uuid": "u1", "rej')
+    assert traces._load_records(path) == [good]
+    assert traces._rejected_counts(path) == {}
+
+
 def test_trace_shard_runs_on_the_pinned_runtime():
     inner = shlex.split(
         shlex.split(

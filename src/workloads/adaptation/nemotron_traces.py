@@ -85,12 +85,18 @@ def select_split(data, work):
                     + "\n"
                 )
         prompts_per_shard.append(len(part))
+    blobs = {
+        Path(path).name: Path(path).resolve().name
+        for paths in files.values()
+        for path in paths
+    }
     write_json(
         work / "selection.json",
         dict(
             dataset=data.dataset,
             revision=data.revision,
             shards=data.shards,
+            blobs=blobs,
             selected={domain: len(chosen[domain]) for domain in corpus.DOMAINS},
             prompts_per_shard=prompts_per_shard,
             rejected=dict(rejected),
@@ -110,13 +116,26 @@ def _stop_ids(tokenizer, snapshot):
     return [tokenizer.eos_token_id]
 
 
+def _load_records(path):
+    """Complete records already written, dropping a torn trailing fragment."""
+    if not path.exists():
+        return []
+    records = []
+    for raw in path.read_text().splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            records.append(json.loads(raw))
+        except json.JSONDecodeError:
+            break
+    return records
+
+
 def _rejected_counts(path):
     """Rejection reasons across the whole record file, including resumed writes."""
-    if not path.exists():
-        return {}
     counts = Counter()
-    for line in path.open():
-        record = json.loads(line)
+    for record in _load_records(path):
         if record.get("rejected"):
             counts[record["rejected"]] += 1
     return dict(counts)
@@ -131,7 +150,8 @@ def generate(shard, work):
     stop_ids = _stop_ids(tokenizer, shard.snapshot)
     prompts = [json.loads(line) for line in shard.prompts.open()]
     out_file = work / "records.jsonl"
-    done = {json.loads(line)["uuid"] for line in out_file.open()} if out_file.exists() else set()
+    existing = _load_records(out_file)
+    done = {record["uuid"] for record in existing}
     todo = [prompt for prompt in prompts if prompt["uuid"] not in done]
     if not todo:
         out_file.touch()
@@ -140,6 +160,9 @@ def generate(shard, work):
             dict(shard=shard.index, records=len(prompts), rejected=_rejected_counts(out_file)),
         )
         return
+    # Rewrite cleanly so a torn tail from a prior crash is gone and the file ends
+    # with a newline before the next batches are appended.
+    out_file.write_text("".join(json.dumps(record) + "\n" for record in existing))
 
     from vllm import LLM, SamplingParams
 
@@ -231,6 +254,8 @@ def pack(run, work):
 
     work = Path(work)
     tokenizer = AutoTokenizer.from_pretrained(run.snapshot)
+    selection_path = run.root / "traces" / "prompts" / "selection.json"
+    selection = json.loads(selection_path.read_text()) if selection_path.is_file() else {}
 
     per_domain = {
         domain: {"total": 0, "rejected": Counter(), "lengths": []}
@@ -321,6 +346,7 @@ def pack(run, work):
     manifest = dict(
         dataset=run.dataset,
         revision=run.revision,
+        blobs=selection.get("blobs", {}),
         model=str(run.snapshot),
         template=hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
         context=run.context,
