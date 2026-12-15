@@ -1,0 +1,275 @@
+"""Configuration, launch wiring and data-stage checks for the XL on-policy family."""
+
+from dataclasses import replace
+import importlib.util
+import json
+import os
+from pathlib import Path
+import runpy
+import shlex
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+from experiments.sps_xl_onpolicy import (
+    ARMS,
+    CONCURRENCY,
+    ExportBackbone,
+    SpsXlOnpolicy,
+    TracePack,
+    TracePrompts,
+    TraceShard,
+)
+from orchestration.named.registry import family_runs
+from workloads.adaptation import sps_xl_onpolicy as worker
+from workloads.evaluation.paper_benchmarks import digest, write_json
+
+REPO = Path(__file__).resolve().parents[1]
+SUITE = "ar-sps-qwen3-1.7b-instruct"
+
+
+def preview(*args, env=None):
+    out = subprocess.check_output(
+        [sys.executable, *args], text=True, env=env, cwd=REPO, stderr=subprocess.DEVNULL
+    )
+    return json.loads(out[out.index("{") :])
+
+
+def _cli_module():
+    path = REPO / "scripts/adaptation/sps_xl_onpolicy.py"
+    spec = importlib.util.spec_from_file_location("sps_xl_onpolicy_cli", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
+    configs = SpsXlOnpolicy.experiment_configs()
+    assert [type(run) for run in configs] == [
+        ExportBackbone,
+        ExportBackbone,
+        TracePrompts,
+        *([TraceShard] * 8),
+        TracePack,
+        TracePack,
+    ]
+    assert {run.name for run in configs} == {
+        "export-ar",
+        "export-sps",
+        "prompts",
+        *[f"{arm}-shard-{index}" for arm in ARMS for index in range(4)],
+        "pack-ar",
+        "pack-sps",
+    }
+    runs = family_runs("sps-xl-onpolicy")
+    assert set(runs) == {(run.name, run.phase) for run in configs}
+    assert all((REPO / run.script).is_file() for run in runs.values())
+    table = {(run.name, run.phase): run for run in configs}
+    assert all((run.gpus, run.nodes) == (1, 1) for run in configs)
+    assert all(
+        (run.concurrency, run.context, run.enforce_eager) == (512, 2048, True)
+        for run in configs
+        if isinstance(run, TraceShard)
+    )
+    assert table["export-ar", "prepare"].checkpoint.name.startswith("ckpt_tokens_30826954752")
+    assert table["export-sps", "prepare"].checkpoint.name.startswith("ckpt_tokens_20000145408")
+    assert table["prompts", "prepare"].output.name == "prompts"
+    assert table["pack-ar", "pack"].output.name == "ar"
+
+
+def test_requirements_gate_shards_and_packs():
+    cli = _cli_module()
+    runs = {(run.name, run.phase): run for run in SpsXlOnpolicy.experiment_configs()}
+    assert cli.requirements(runs["export-ar", "prepare"], runs) == []
+    assert cli.requirements(runs["prompts", "prepare"], runs) == []
+    shard = runs["ar-shard-0", "trace"]
+    assert cli.requirements(shard, runs) == [
+        (shard.prompts.parent, "manifest.json"),
+        (shard.export, "export.json"),
+        (shard.export, "model.safetensors"),
+    ]
+    pack = runs["pack-ar", "pack"]
+    assert cli.requirements(pack, runs) == [
+        (pack.prompts.parent, "manifest.json"),
+        *( (path, "done.json") for path in pack.shard_outputs ),
+    ]
+
+
+def test_native_preview_matches_named_launcher_and_uses_runtime():
+    for name, phase in (("prompts", "prepare"), ("ar-shard-0", "trace"), ("pack-sps", "pack"), ("export-ar", "prepare")):
+        native = preview(
+            "scripts/adaptation/sps_xl_onpolicy.py",
+            name,
+            phase,
+            "--dry",
+            env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+        )
+        named = preview(
+            "scripts/run_train_jobs.py",
+            "--experiment",
+            f"sps-xl-onpolicy/{name}",
+            "--phase",
+            phase,
+            "--dry",
+        )
+        assert native == named
+        assert native["payload"]["instance_type"] == "a100.1gpu"
+        command = shlex.split(shlex.split(native["payload"]["script"])[-1])
+        if phase == "trace":
+            assert command[0].endswith("/vllm-runtime/python")
+        else:
+            assert command[0].endswith("/.venv/bin/python")
+        worker_args = command[command.index("scripts/adaptation/sps_xl_onpolicy.py") + 1 :]
+        action = {"prepare": "select" if name == "prompts" else "export", "trace": "generate", "pack": "pack"}[phase]
+        assert worker_args == [name, phase, "--worker", action]
+
+
+def test_export_maps_weights_and_config(tmp_path, monkeypatch):
+    from modeling.models.full_attention_model import Model, ModelConfig
+
+    torch.manual_seed(0)
+    dim = dict(
+        vocab_size=128, block_size=32, n_layer=2, n_head=4, hidden_size=64,
+        intermediate_size=192, norm_eps=1e-6, dropout=0.0, bias=False,
+        eos_token_id=3, pad_token_id=4,
+    )
+    model = Model(ModelConfig(use_triton_full_attention=False, **dim))
+    weights = {f"_orig_mod.{name}": value.detach() for name, value in model.state_dict().items()}
+    spec = {
+        "_target_": "modeling.models.full_attention_model.Model",
+        "config": {"_target_": "modeling.models.full_attention_model.ModelConfig", **dim},
+    }
+    source = tmp_path / "source.pt"
+    torch.save(dict(model=weights, config={"model": spec}, optimizer={}), source)
+    import experiments.sps_xl_onpolicy as family
+
+    monkeypatch.setitem(family.CHECKPOINTS, "ar", source)
+    run = ExportBackbone("ar")
+    work = tmp_path / "export"
+    worker.export_backbone(run, work)
+    from safetensors.torch import load_file
+
+    tensors = load_file(work / "model.safetensors")
+    assert tensors["model.embed_tokens.weight"].dtype == torch.bfloat16
+    assert tensors["model.layers.0.self_attn.q_proj.weight"].shape == (64, 64)
+    assert tensors["model.layers.1.mlp.down_proj.weight"].shape == (64, 192)
+    config = json.loads((work / "config.json").read_text())
+    assert config["architectures"] == ["StandardXLForCausalLM"]
+    assert config["model_type"] == "llama"
+    assert config["num_attention_heads"] == 4
+    assert config["head_dim"] == 16
+    record = json.loads((work / "export.json").read_text())
+    assert record["arm"] == "ar" and record["tensors"]["count"] == len(tensors)
+
+
+def test_prompt_selection_and_shard_indices(tmp_path, monkeypatch):
+    train = np.arange(1, 301, dtype=np.uint16)
+    val = np.arange(1001, 1301, dtype=np.uint16)
+    (tmp_path / "train.bin").write_bytes(train.tobytes())
+    (tmp_path / "val.bin").write_bytes(val.tobytes())
+    monkeypatch.setattr(worker, "DATA_BYTES", {"train": train.nbytes, "val": val.nbytes})
+    monkeypatch.setattr(TracePrompts, "data", tmp_path)
+    run = TracePrompts(
+        data_bytes=(train.nbytes, val.nbytes),
+        train_prompts=8,
+        val_prompts=4,
+        test_prompts=4,
+        prompt_tokens=4,
+        generate_tokens=4,
+        window_tokens=8,
+        shards=4,
+        skip_val_rows=1,
+        seed=7,
+    )
+    work = tmp_path / "work"
+    manifest = worker.select_prompts(run, work)
+    prompts = np.load(work / "prompts.npy")
+    splits = np.load(work / "splits.npy")
+    assert prompts.shape == (16, 4) and prompts.dtype == np.uint16
+    assert splits.tolist() == [0] * 8 + [1] * 4 + [2] * 4
+    assert manifest["counts"] == {"train": 8, "val": 4, "test": 4}
+    assert not np.isin(prompts, 50256).any()
+    assert manifest["sha256"]["prompts"] == digest(work / "prompts.npy")
+    for index in range(4):
+        indices = worker.shard_indices(manifest, index)
+        assert len(indices) == 4
+        assert splits[indices].tolist().count(0) == 2
+    # Val/test held-out prompts avoid the first skipped rows of val.bin.
+    assert (prompts[8:] >= 1001 + 8).all()
+
+
+def test_allowed_tokens_match_the_reference_suppression():
+    ar = worker._allowed_tokens("ar")
+    sps = worker._allowed_tokens("sps")
+    assert len(ar) == 50304 - 1 and 50303 not in ar and 50257 in ar
+    assert len(sps) == 50304 - 2 and 50257 not in sps and 50303 not in sps
+
+
+def test_pack_builds_rows_masks_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(TracePrompts, "root", tmp_path)
+    monkeypatch.setattr(TracePack, "root", tmp_path)
+    train = np.arange(1, 301, dtype=np.uint16)
+    val = np.arange(1001, 1301, dtype=np.uint16)
+    (tmp_path / "train.bin").write_bytes(train.tobytes())
+    (tmp_path / "val.bin").write_bytes(val.tobytes())
+    monkeypatch.setattr(worker, "DATA_BYTES", {"train": train.nbytes, "val": val.nbytes})
+    monkeypatch.setattr(TracePrompts, "data", tmp_path)
+    prompts_run = TracePrompts(
+        data_bytes=(train.nbytes, val.nbytes),
+        train_prompts=8,
+        val_prompts=4,
+        test_prompts=4,
+        prompt_tokens=4,
+        generate_tokens=4,
+        window_tokens=8,
+        shards=4,
+        skip_val_rows=1,
+        seed=7,
+    )
+    prompt_work = tmp_path / "traces" / "prompts"
+    manifest = worker.select_prompts(prompts_run, prompt_work)
+    prompts = np.load(prompt_work / "prompts.npy")
+    splits = np.load(prompt_work / "splits.npy")
+    records_by_shard = {index: [] for index in range(4)}
+    for shard in range(4):
+        for index in worker.shard_indices(manifest, shard):
+            index = int(index)
+            # One trace stops early, the others fill the continuation budget.
+            generated = [7, 8] if index == 0 else [9, 10, 11, 12]
+            records_by_shard[shard].append(
+                dict(
+                    index=index,
+                    split=int(splits[index]),
+                    prompt_sha256=worker._sha256_bytes(prompts[index].tobytes()),
+                    generated_ids=generated,
+                    finish_reason="stop" if len(generated) < 4 else "length",
+                )
+            )
+        directory = tmp_path / "traces" / "ar" / f"shard-{shard}"
+        directory.mkdir(parents=True)
+        (directory / "records.jsonl").write_text(
+            "".join(json.dumps(record) + "\n" for record in records_by_shard[shard])
+        )
+    pack_run = TracePack("ar", context=8)
+    result = worker.pack(pack_run, tmp_path / "data-onpolicy" / "ar")
+    rows = np.fromfile(tmp_path / "data-onpolicy" / "ar" / "train.bin", dtype=np.uint16).reshape(-1, 8)
+    masks = np.fromfile(tmp_path / "data-onpolicy" / "ar" / "train.mask.bin", dtype=np.uint8).reshape(-1, 8)
+    assert result["rows"] == {"train": 8, "val": 4, "test": 4}
+    assert rows.shape == (8, 8) and masks.shape == (8, 8)
+    assert rows[0, :4].tolist() == prompts[0].tolist()
+    assert rows[0, 4:6].tolist() == [7, 8]
+    assert rows[0, 6:].tolist() == [50256, 50256]
+    assert masks[0].tolist() == [0, 0, 0, 0, 1, 1, 0, 0]
+    assert masks[1].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert result["finish_reasons"] == {"stop": 1, "length": 15}
+    assert result["sha256"]["train.bin"] == digest(tmp_path / "data-onpolicy" / "ar" / "train.bin")
+
+
+def test_load_records_drops_a_torn_tail(tmp_path):
+    path = tmp_path / "records.jsonl"
+    good = {"index": 0, "generated_ids": [1, 2]}
+    path.write_text(json.dumps(good) + "\n" + '{"index": 1, "gener')
+    assert worker._load_records(path) == [good]

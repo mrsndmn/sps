@@ -1,0 +1,170 @@
+"""On-policy trace generation for the pretrained causal and zero-window SPS XL models."""
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+from experiments.environment import COMMON_ROOT
+from experiments.launch import Launch
+from experiments.sps_xl_anchors import CHECKPOINTS, DATA
+
+ROOT = COMMON_ROOT / "sps-xl-onpolicy-v1"
+SCRIPT = "scripts/adaptation/sps_xl_onpolicy.py"
+SUITE = "ar-sps-qwen3-1.7b-instruct"
+ARMS = ("ar", "sps")
+SHARDS = 4
+CONCURRENCY = 512
+PROMPT_TOKENS = 1024
+GENERATE_TOKENS = 1024
+TRAIN_PROMPTS = 8192
+VAL_PROMPTS = 32
+TEST_PROMPTS = 32
+HELDOUT_PROMPTS = VAL_PROMPTS + TEST_PROMPTS
+SEED = 1337
+DATA_BYTES = {"train": 51676277206, "val": 528653082}
+EOS_TOKEN_ID = 50256
+PAD_TOKEN_ID = 50303
+PREDICT_TOKEN_ID = 50257
+RUNTIME = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
+RUNTIME_COMMIT = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
+
+
+@dataclass(frozen=True)
+class ExportBackbone:
+    arm: str
+    phase: str = "prepare"
+    gpus: int = 1
+    nodes: int = 1
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def name(self):
+        return f"export-{self.arm}"
+
+    @property
+    def checkpoint(self):
+        return CHECKPOINTS[self.arm]
+
+    @property
+    def output(self):
+        return self.root / "exports" / self.arm
+
+
+@dataclass(frozen=True)
+class TracePrompts:
+    phase: str = "prepare"
+    name: str = "prompts"
+    gpus: int = 1
+    nodes: int = 1
+    data: ClassVar = DATA
+    data_bytes: tuple = (DATA_BYTES["train"], DATA_BYTES["val"])
+    train_prompts: int = TRAIN_PROMPTS
+    val_prompts: int = VAL_PROMPTS
+    test_prompts: int = TEST_PROMPTS
+    prompt_tokens: int = PROMPT_TOKENS
+    generate_tokens: int = GENERATE_TOKENS
+    window_tokens: int = PROMPT_TOKENS + GENERATE_TOKENS
+    # The off-policy eval uses the first 64 rows of val.bin.
+    skip_val_rows: int = 64
+    seed: int = SEED
+    shards: int = SHARDS
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def output(self):
+        return self.root / "traces" / "prompts"
+
+
+@dataclass(frozen=True)
+class TraceShard:
+    arm: str
+    index: int
+    phase: str = "trace"
+    gpus: int = 1
+    nodes: int = 1
+    shards: int = SHARDS
+    concurrency: int = CONCURRENCY
+    prompt_tokens: int = PROMPT_TOKENS
+    generate_tokens: int = GENERATE_TOKENS
+    context: int = PROMPT_TOKENS + GENERATE_TOKENS
+    gpu_memory_utilization: float = 0.9
+    enforce_eager: bool = True
+    runtime: ClassVar = RUNTIME
+    runtime_commit: ClassVar = RUNTIME_COMMIT
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def name(self):
+        return f"{self.arm}-shard-{self.index}"
+
+    @property
+    def export(self):
+        return self.root / "exports" / self.arm
+
+    @property
+    def prompts(self):
+        return self.root / "traces" / "prompts" / "prompts.npy"
+
+    @property
+    def splits(self):
+        return self.root / "traces" / "prompts" / "splits.npy"
+
+    @property
+    def output(self):
+        return self.root / "traces" / self.arm / f"shard-{self.index}"
+
+
+@dataclass(frozen=True)
+class TracePack:
+    arm: str
+    phase: str = "pack"
+    gpus: int = 1
+    nodes: int = 1
+    context: int = PROMPT_TOKENS + GENERATE_TOKENS
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def name(self):
+        return f"pack-{self.arm}"
+
+    @property
+    def output(self):
+        return self.root / "data-onpolicy" / self.arm
+
+    @property
+    def prompts(self):
+        return self.root / "traces" / "prompts" / "prompts.npy"
+
+    @property
+    def splits(self):
+        return self.root / "traces" / "prompts" / "splits.npy"
+
+    @property
+    def shard_outputs(self):
+        return tuple(
+            self.root / "traces" / self.arm / f"shard-{index}"
+            for index in range(SHARDS)
+        )
+
+
+class SpsXlOnpolicy:
+    @classmethod
+    def experiment_configs(cls):
+        return [
+            *(ExportBackbone(arm) for arm in ARMS),
+            TracePrompts(),
+            *(TraceShard(arm, index) for arm in ARMS for index in range(SHARDS)),
+            *(TracePack(arm) for arm in ARMS),
+        ]
+
+    @classmethod
+    def launches(cls, family):
+        for run in cls.experiment_configs():
+            yield Launch(run.name, run.phase, run.script, (run.name, run.phase))
+
+    @classmethod
+    def launch_environment(cls, family):
+        return {"SPS_EXPERIMENT_SUITE": SUITE}
