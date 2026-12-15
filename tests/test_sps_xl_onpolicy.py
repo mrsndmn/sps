@@ -165,6 +165,60 @@ def test_export_maps_weights_and_config(tmp_path, monkeypatch):
     assert record["arm"] == "ar" and record["tensors"]["count"] == len(tensors)
 
 
+def test_sps_export_writes_zero_window_config(tmp_path, monkeypatch):
+    from modeling.models.sps import SPSConfig, SPSModel
+
+    torch.manual_seed(0)
+    dim = dict(
+        vocab_size=128, block_size=32, n_layer=2, n_head=4, hidden_size=64,
+        intermediate_size=192, norm_eps=1e-6, dropout=0.0, bias=False,
+        eos_token_id=3, pad_token_id=4,
+    )
+    model = SPSModel(
+        SPSConfig(predict_token_id=5, window_size=0, warp_specialize=False, **dim)
+    )
+    weights = {f"_orig_mod.{name}": value.detach() for name, value in model.state_dict().items()}
+    spec = {
+        "_target_": "modeling.models.sps.SPSModel",
+        "config": {"_target_": "modeling.models.sps.SPSConfig", "predict_token_id": 5, "window_size": 0, **dim},
+    }
+    source = tmp_path / "source.pt"
+    torch.save(dict(model=weights, config={"model": spec}, optimizer={}), source)
+    import experiments.sps_xl_onpolicy as family
+
+    monkeypatch.setitem(family.CHECKPOINTS, "sps", source)
+    work = tmp_path / "export"
+    worker.export_backbone(ExportBackbone("sps"), work)
+    config = json.loads((work / "config.json").read_text())
+    assert config["architectures"] == ["SPSXLForCausalLM"]
+    assert config["sps_predict_token_id"] == 5 and config["sps_window_size"] == 0
+    record = json.loads((work / "export.json").read_text())
+    assert record["arm"] == "sps" and record["tensors"]["count"] == 21
+
+
+def test_export_rejects_nonzero_window_sps(tmp_path, monkeypatch):
+    from modeling.models.sps import SPSConfig, SPSModel
+
+    dim = dict(
+        vocab_size=128, block_size=32, n_layer=1, n_head=4, hidden_size=64,
+        intermediate_size=192, norm_eps=1e-6, dropout=0.0, bias=False,
+        eos_token_id=3, pad_token_id=4,
+    )
+    model = SPSModel(SPSConfig(predict_token_id=5, window_size=64, warp_specialize=False, **dim))
+    weights = {f"_orig_mod.{name}": value.detach() for name, value in model.state_dict().items()}
+    spec = {
+        "_target_": "modeling.models.sps.SPSModel",
+        "config": {"_target_": "modeling.models.sps.SPSConfig", "predict_token_id": 5, "window_size": 64, **dim},
+    }
+    source = tmp_path / "source.pt"
+    torch.save(dict(model=weights, config={"model": spec}, optimizer={}), source)
+    import experiments.sps_xl_onpolicy as family
+
+    monkeypatch.setitem(family.CHECKPOINTS, "sps", source)
+    with pytest.raises(ValueError, match="zero-window"):
+        worker.export_backbone(ExportBackbone("sps"), tmp_path / "export")
+
+
 def test_prompt_selection_and_shard_indices(tmp_path, monkeypatch):
     train = np.arange(1, 301, dtype=np.uint16)
     val = np.arange(1001, 1301, dtype=np.uint16)
@@ -201,11 +255,11 @@ def test_prompt_selection_and_shard_indices(tmp_path, monkeypatch):
     assert (prompts[8:] >= 1001 + 8).all()
 
 
-def test_allowed_tokens_match_the_reference_suppression():
-    ar = worker._allowed_tokens("ar")
-    sps = worker._allowed_tokens("sps")
-    assert len(ar) == 50304 - 1 and 50303 not in ar and 50257 in ar
-    assert len(sps) == 50304 - 2 and 50257 not in sps and 50303 not in sps
+def test_allowed_tokens_cover_only_text_and_eos():
+    for arm in ("ar", "sps"):
+        allowed = worker._allowed_tokens(arm)
+        assert allowed == list(range(50257))
+        assert 50256 in allowed and 50257 not in allowed and 50303 not in allowed
 
 
 def test_pack_builds_rows_masks_and_manifest(tmp_path, monkeypatch):
@@ -237,15 +291,15 @@ def test_pack_builds_rows_masks_and_manifest(tmp_path, monkeypatch):
     for shard in range(4):
         for index in worker.shard_indices(manifest, shard):
             index = int(index)
-            # One trace stops early, the others fill the continuation budget.
-            generated = [7, 8] if index == 0 else [9, 10, 11, 12]
+            # One trace stops early with a terminal EOS, the others fill the budget.
+            generated = [7, 8, 50256] if index == 0 else [9, 10, 11, 12]
             records_by_shard[shard].append(
                 dict(
                     index=index,
                     split=int(splits[index]),
                     prompt_sha256=worker._sha256_bytes(prompts[index].tobytes()),
                     generated_ids=generated,
-                    finish_reason="stop" if len(generated) < 4 else "length",
+                    finish_reason="stop" if index == 0 else "length",
                 )
             )
         directory = tmp_path / "traces" / "ar" / f"shard-{shard}"
@@ -260,9 +314,9 @@ def test_pack_builds_rows_masks_and_manifest(tmp_path, monkeypatch):
     assert result["rows"] == {"train": 8, "val": 4, "test": 4}
     assert rows.shape == (8, 8) and masks.shape == (8, 8)
     assert rows[0, :4].tolist() == prompts[0].tolist()
-    assert rows[0, 4:6].tolist() == [7, 8]
-    assert rows[0, 6:].tolist() == [50256, 50256]
-    assert masks[0].tolist() == [0, 0, 0, 0, 1, 1, 0, 0]
+    assert rows[0, 4:7].tolist() == [7, 8, 50256]
+    assert rows[0, 7].tolist() == 50256
+    assert masks[0].tolist() == [0, 0, 0, 0, 1, 1, 1, 0]
     assert masks[1].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
     assert result["finish_reasons"] == {"stop": 1, "length": 15}
     assert result["sha256"]["train.bin"] == digest(tmp_path / "data-onpolicy" / "ar" / "train.bin")

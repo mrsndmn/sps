@@ -14,13 +14,10 @@ from experiments.sps_xl_onpolicy import (
     DATA_BYTES,
     EOS_TOKEN_ID,
     GENERATE_TOKENS,
-    PAD_TOKEN_ID,
-    PREDICT_TOKEN_ID,
     PROMPT_TOKENS,
 )
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
-VOCAB_SIZE = 50304
 GENERATE_BATCH = 512
 
 
@@ -56,6 +53,18 @@ def export_backbone(run, work):
     }
     if target != expected[run.arm]:
         raise RuntimeError(f"Unexpected checkpoint target {target} for {run.arm}")
+    if bool(config.get("bias", True)) is not False:
+        raise ValueError("The exported model assumes attention and MLP projections without bias")
+    if float(config.get("dropout", 0.0)) != 0.0:
+        raise ValueError("The exported model assumes zero dropout")
+    if int(config["hidden_size"]) % int(config["n_head"]):
+        raise ValueError("hidden_size must be divisible by n_head")
+    if run.arm == "sps":
+        if int(config.get("window_size", -1)) != 0:
+            raise ValueError("The SPS vLLM wrapper serves zero-window checkpoints only")
+        predict_token = int(config.get("predict_token_id", -1))
+        if not 0 <= predict_token < int(config["vocab_size"]):
+            raise ValueError("Invalid SPS predict_token_id")
 
     def strip(name):
         key = f"_orig_mod.{name}"
@@ -143,26 +152,24 @@ def export_backbone(run, work):
     print(json.dumps(dict(arm=run.arm, exported=str(weight_path), **summary)), flush=True)
 
 
-def _sample_starts(stream, count, rng, window, floor):
+def _sample_starts(stream, count, rng, width, floor):
+    """Non-overlapping EOS-free prompt windows drawn uniformly from the stream."""
     starts = []
     attempts = 0
-    max_start = max(0, len(stream) - window)
+    max_start = max(0, len(stream) - width)
     while len(starts) < count:
         attempts += 1
         if attempts > count * 100:
             raise RuntimeError("Cannot sample enough prompt windows")
         start = int(rng.integers(floor, max_start + 1))
         position = bisect_left(starts, start)
-        if position and start - starts[position - 1] < window:
+        if position and start - starts[position - 1] < width:
             continue
-        if position < len(starts) and starts[position] - start < window:
+        if position < len(starts) and starts[position] - start < width:
             continue
-        chunk = np.asarray(stream[start : start + window])
-        eos_count = int((chunk == EOS_TOKEN_ID).sum())
-        if eos_count:
+        chunk = np.asarray(stream[start : start + width])
+        if int((chunk == EOS_TOKEN_ID).sum()):
             continue
-        # Ensure the model has at least one continuation token of real document
-        # context after its prompt; records that stop earlier remain valid.
         starts.insert(position, start)
     return starts
 
@@ -182,14 +189,14 @@ def select_prompts(run, work):
     window = run.window_tokens
     rng = np.random.default_rng(run.seed)
     train_starts = _sample_starts(
-        streams["train"], run.train_prompts, rng, window, floor=0
+        streams["train"], run.train_prompts, rng, run.prompt_tokens, floor=0
     )
     val_floor = run.skip_val_rows * window
     heldout_starts = _sample_starts(
         streams["val"],
         run.val_prompts + run.test_prompts,
         np.random.default_rng(run.seed + 1),
-        window,
+        run.prompt_tokens,
         floor=val_floor,
     )
     starts = train_starts + heldout_starts
@@ -226,6 +233,7 @@ def select_prompts(run, work):
         window_tokens=window,
         seed=run.seed,
         skip_val_rows=run.skip_val_rows,
+        prompt_rule="uniform EOS-free prompt windows; continuation may stop naturally at EOS",
         counts={
             "train": run.train_prompts,
             "val": run.val_prompts,
@@ -304,10 +312,9 @@ def register_vllm_models():
 
 
 def _allowed_tokens(arm):
-    suppressed = {PAD_TOKEN_ID}
-    if arm == "sps":
-        suppressed.add(PREDICT_TOKEN_ID)
-    return [token for token in range(VOCAB_SIZE) if token not in suppressed]
+    """Only the GPT-2 text vocabulary and EOS; every padded or SPS special id is invalid."""
+    del arm
+    return list(range(EOS_TOKEN_ID + 1))
 
 
 def generate(run, work):
@@ -329,18 +336,31 @@ def generate(run, work):
     existing = _load_records(out_file)
     done = {int(record["index"]) for record in existing}
     todo = [int(index) for index in indices if int(index) not in done]
+    def done_record(records, seconds):
+        lengths = [len(record["generated_ids"]) for record in records]
+        return dict(
+            arm=run.arm,
+            shard=run.index,
+            records=len(records),
+            generated_tokens=int(sum(lengths)),
+            finish_reasons=dict(Counter(record["finish_reason"] for record in records)),
+            lengths=_percentiles(lengths),
+            seconds=seconds,
+            concurrency=run.concurrency,
+            context=run.context,
+            prompt_manifest_sha256=manifest["sha256"]["prompts"],
+            runtime_commit=run.runtime_commit,
+        )
+
     if not todo:
         out_file.touch()
-        write_json(
-            work / "done.json",
-            dict(
-                arm=run.arm,
-                shard=run.index,
-                records=len(indices),
-                generated_tokens=int(sum(len(record["generated_ids"]) for record in existing)),
-                finish_reasons=dict(Counter(record["finish_reason"] for record in existing)),
-            ),
+        previous = work / "done.json"
+        seconds = (
+            json.loads(previous.read_text()).get("seconds", 0.0)
+            if previous.is_file()
+            else 0.0
         )
+        write_json(work / "done.json", done_record(existing, seconds))
         return
 
     out_file.write_text("".join(json.dumps(record) + "\n" for record in existing))
@@ -374,8 +394,10 @@ def generate(run, work):
         for index, response in zip(batch, outputs, strict=True):
             out, = response.outputs
             token_ids = list(out.token_ids)
-            if token_ids and token_ids[-1] == EOS_TOKEN_ID:
-                token_ids = token_ids[:-1]
+            if out.finish_reason == "stop" and (
+                not token_ids or token_ids[-1] != EOS_TOKEN_ID
+            ):
+                token_ids.append(EOS_TOKEN_ID)
             record = dict(
                 index=int(index),
                 split=int(splits[index]),
@@ -399,23 +421,7 @@ def generate(run, work):
             flush=True,
         )
     records = _load_records(out_file)
-    lengths = [len(record["generated_ids"]) for record in records]
-    write_json(
-        work / "done.json",
-        dict(
-            arm=run.arm,
-            shard=run.index,
-            records=len(records),
-            generated_tokens=int(sum(lengths)),
-            finish_reasons=dict(Counter(record["finish_reason"] for record in records)),
-            lengths=_percentiles(lengths),
-            seconds=time.monotonic() - began,
-            concurrency=run.concurrency,
-            context=run.context,
-            prompt_manifest_sha256=manifest["sha256"]["prompts"],
-            runtime_commit=run.runtime_commit,
-        ),
-    )
+    write_json(work / "done.json", done_record(records, time.monotonic() - began))
 
 
 def pack(run, work):

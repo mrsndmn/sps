@@ -23,3 +23,6 @@ Pending completion of trace generation.
 
 - 2026-12-16: Added the family, vLLM exports, FineWeb-Edu prompt selection,
   four-shard trace generation per backbone and on-policy corpus packing.
+- 2026-12-16: Review fixes: only GPT-2 text tokens and EOS may be generated, an
+  emitted EOS stays inside the on-policy mask, prompt windows are sampled without
+  the long-document lookahead, and export checks validate the served geometry.
