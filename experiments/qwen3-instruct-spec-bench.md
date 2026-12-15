@@ -174,3 +174,5 @@ scoring: GSM8K 440/1319 (0.3336, same as `orthrus-31`, plain 0.3237); MATH-500 3
   HumanEval and MBPP remain single jobs.
 - 2026-12-15: Recorded the `slot-anchored-onpolicy-31` benchmark on all four tasks and
   its comparison with `orthrus-31` and plain decoding.
+- 2026-12-16: Added `slot-anchored-onpolicy-short-31`, serving the short on-policy
+  checkpoint with the same four shards on long tasks.

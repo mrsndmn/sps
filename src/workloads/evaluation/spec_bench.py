@@ -272,7 +272,7 @@ def anchored_export(export, work):
 def slot_export_path(arm):
     """The serving export of a slot arm from its training family root."""
     root = family.ONPOLICY_ROOT if arm.export_root == "onpolicy" else family.SLOT_ROOT
-    return root / arm.export / "train" / "model"
+    return root / arm.export / getattr(arm, "export_phase", "train") / "model"
 
 
 def slot_export(run):

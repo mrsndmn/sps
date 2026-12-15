@@ -323,11 +323,14 @@ def test_family_lists_data_and_every_arm_per_task():
     anchored = {}
     for arm in family.ARMS:
         if arm.method == "anchored_slots":
-            anchored.setdefault((arm.export_root, arm.export), []).append(arm.drafts)
+            anchored.setdefault((arm.export_root, arm.export, arm.export_phase), []).append(arm.drafts)
     assert anchored == {
-        ("orthrus", config): ([8, 31] if mask == "causal" else [31])
+        ("orthrus", config, "train"): ([8, 31] if mask == "causal" else [31])
         for config, (_, mask, _) in qwen_slot_orthrus.CONFIGURATIONS.items()
-    } | {("onpolicy", "distinct_causal"): [31]}
+    } | {
+        ("onpolicy", "distinct_causal", "train"): [31],
+        ("onpolicy", "distinct_causal", "short"): [31],
+    }
     onpolicy = family.SpecBenchEval("slot-anchored-onpolicy-31", "gsm8k")
     assert onpolicy.definition.export_root == "onpolicy"
     assert (onpolicy.shards, onpolicy.shard, onpolicy.name) == (
@@ -346,6 +349,12 @@ def test_family_lists_data_and_every_arm_per_task():
     merge = family.SpecBenchMerge("slot-anchored-onpolicy-31", "gsm8k")
     assert merge.name == "slot-anchored-onpolicy-31-gsm8k" and merge.shards == 4
     assert merge.output == merge.root / "slot-anchored-onpolicy-31" / "gsm8k"
+    short = family.SpecBenchEval("slot-anchored-onpolicy-short-31", "math500", shard=1)
+    assert short.shards == 4 and short.output.name == "math500-shard-1-of-4"
+    short_arm = family.SpecBenchEval("slot-anchored-onpolicy-short-31", "math500").definition
+    assert bench.slot_export_path(short_arm) == (
+        family.ONPOLICY_ROOT / "distinct_causal" / "short" / "model"
+    )
 
 
 def preview(*args, env=None):

@@ -105,6 +105,8 @@ class Arm:
     export_root: str = "orthrus"
     # Per-task shard counts for long tasks; tasks absent here run as one shard.
     shards: tuple[tuple[str, int], ...] = ()
+    # Training phase directory holding ``model/`` and ``trained.json``.
+    export_phase: str = "train"
 
 
 ARMS = (
@@ -132,6 +134,15 @@ ARMS = (
         "distinct_causal",
         "onpolicy",
         (("gsm8k", 4), ("math500", 4)),
+    ),
+    Arm(
+        "slot-anchored-onpolicy-short-31",
+        "anchored_slots",
+        31,
+        "distinct_causal",
+        "onpolicy",
+        (("gsm8k", 4), ("math500", 4)),
+        export_phase="short",
     ),
 )
 
