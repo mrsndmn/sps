@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from experiments import qwen_slot_orthrus
+from experiments import qwen_slot_onpolicy
 from experiments.environment import COMMON_ROOT, HF_HOME
 from experiments.launch import Launch
 
@@ -35,6 +36,7 @@ ORTHRUS_PROPOSER = "workloads.serving.orthrus.OrthrusProposer"
 ROOT = COMMON_ROOT / "qwen3-instruct-spec-bench-v1"
 # The slot arms serve the training family's own exports, one per configuration.
 SLOT_ROOT = qwen_slot_orthrus.ROOT
+ONPOLICY_ROOT = qwen_slot_onpolicy.ROOT
 SCRIPT = "scripts/evaluation/spec_bench.py"
 
 
@@ -99,6 +101,10 @@ class Arm:
     method: str | None
     drafts: int
     export: str | None = None
+    # Which training family holds the export: "orthrus" or "onpolicy".
+    export_root: str = "orthrus"
+    # Per-task shard counts for long tasks; tasks absent here run as one shard.
+    shards: tuple[tuple[str, int], ...] = ()
 
 
 ARMS = (
@@ -116,6 +122,16 @@ ARMS = (
         Arm(f"slot-anchored-{config}-{drafts}", "anchored_slots", drafts, config)
         for config in qwen_slot_orthrus.CONFIGURATIONS
         for drafts in ((8, 31) if qwen_slot_orthrus.CONFIGURATIONS[config][1] == "causal" else (31,))
+    ),
+    # The equal-compute on-policy run. Long benchmarks are four row shards that
+    # are merged after all shards finish; short tasks run as one job.
+    Arm(
+        "slot-anchored-onpolicy-31",
+        "anchored_slots",
+        31,
+        "distinct_causal",
+        "onpolicy",
+        (("gsm8k", 4), ("math500", 4)),
     ),
 )
 
@@ -165,6 +181,7 @@ class SpecBenchEval:
     phase: str = "eval"
     gpus: int = 1
     context: int = 4096
+    shard: int = 0
     tasks: tuple[Task, ...] = TASKS
     arms: tuple[Arm, ...] = ARMS
     runtime: ClassVar = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
@@ -172,8 +189,14 @@ class SpecBenchEval:
     script: ClassVar = SCRIPT
 
     @property
+    def shards(self):
+        return dict(self.definition.shards).get(self.task, 1)
+
+    @property
     def name(self):
-        return f"{self.arm}-{self.task}"
+        if self.shards == 1:
+            return f"{self.arm}-{self.task}"
+        return f"{self.arm}-{self.task}-shard{self.shard}of{self.shards}"
 
     @property
     def definition(self):
@@ -197,14 +220,28 @@ class SpecBenchEval:
 
     @property
     def output(self):
-        return self.root / self.arm / self.task
+        base = self.root / self.arm / self.task
+        if self.shards == 1:
+            return base
+        return base.parent / f"{self.task}-shard-{self.shard}-of-{self.shards}"
 
     @classmethod
     def experiment_configs(cls):
         return [
             SpecBenchData(),
             SpecBenchWeights(),
-            *(cls(arm.name, task.name) for arm in ARMS for task in TASKS),
+            *(
+                cls(arm.name, task.name, shard=shard)
+                for arm in ARMS
+                for task in TASKS
+                for shard in range(dict(arm.shards).get(task.name, 1))
+            ),
+            *(
+                SpecBenchMerge(arm.name, task.name)
+                for arm in ARMS
+                for task in TASKS
+                if dict(arm.shards).get(task.name, 1) > 1
+            ),
         ]
 
     @classmethod
@@ -213,8 +250,59 @@ class SpecBenchEval:
         yield Launch("orthrus-weights", "prepare", cls.script, ("orthrus-weights", "prepare"))
         for run in cls.experiment_configs():
             if isinstance(run, cls):
-                yield Launch(run.name, "eval", cls.script, (run.arm, run.task))
+                args = (run.arm, run.task)
+                if run.shards > 1:
+                    args = (*args, "--shard", str(run.shard))
+                yield Launch(run.name, "eval", cls.script, args)
+            elif isinstance(run, SpecBenchMerge):
+                yield Launch(run.name, "merge", cls.script, (run.arm, run.task, "--merge"))
 
     @classmethod
     def launch_environment(cls, family):
         return {"SPS_EXPERIMENT_SUITE": "ar-sps-qwen3-1.7b-instruct"}
+
+
+@dataclass(frozen=True)
+class SpecBenchMerge:
+    """Combine the row shards of one long benchmark into the full result."""
+
+    arm: str
+    task: str
+    phase: str = "merge"
+    gpus: int = 1
+    context: int = 4096
+    tasks: tuple[Task, ...] = TASKS
+    arms: tuple[Arm, ...] = ARMS
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def shards(self):
+        return dict(self.definition.shards).get(self.task, 1)
+
+    @property
+    def name(self):
+        return f"{self.arm}-{self.task}"
+
+    @property
+    def definition(self):
+        return next(arm for arm in self.arms if arm.name == self.arm)
+
+    @property
+    def settings(self):
+        return next(task for task in self.tasks if task.name == self.task)
+
+    @property
+    def data(self):
+        return self.root / "data"
+
+    @property
+    def output(self):
+        return self.root / self.arm / self.task
+
+    @property
+    def shard_outputs(self):
+        return tuple(
+            self.root / self.arm / f"{self.task}-shard-{index}-of-{self.shards}"
+            for index in range(self.shards)
+        )

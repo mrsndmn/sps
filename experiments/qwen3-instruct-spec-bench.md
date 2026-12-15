@@ -145,3 +145,7 @@ three configurations have not been served.
   their own runtime. The published `slot-distinct_causal-31` results above stay as the
   record of that loop. The staged copy of an export now remembers which export it serves
   and is rebuilt when another one is staged into the same place.
+- 2026-12-15: Added the `slot-anchored-onpolicy-31` arm serving the on-policy
+  `distinct_causal` export, and row sharding for long tasks: GSM8K and MATH-500 run as
+  four single-GPU shard jobs whose trajectories are merged into the usual full summary;
+  HumanEval and MBPP remain single jobs.

@@ -269,9 +269,15 @@ def anchored_export(export, work):
     return model
 
 
+def slot_export_path(arm):
+    """The serving export of a slot arm from its training family root."""
+    root = family.ONPOLICY_ROOT if arm.export_root == "onpolicy" else family.SLOT_ROOT
+    return root / arm.export / "train" / "model"
+
+
 def slot_export(run):
     """The training family's serving export behind a slot arm."""
-    export = family.SLOT_ROOT / run.definition.export / "train" / "model"
+    export = slot_export_path(run.definition)
     horizons = json.loads((export / "config.json").read_text())["sps_horizons"]
     if run.definition.drafts >= horizons:
         raise ValueError("Requested draft length exceeds the trained horizons")
@@ -495,8 +501,8 @@ def _capped(trajectories):
 def identity(run, table):
     """What a stored trajectory must have been generated with."""
     return dict(
-        arm=asdict(run.definition),
-        task=asdict(run.settings),
+        arm=json.loads(json.dumps(asdict(run.definition))),
+        task=json.loads(json.dumps(asdict(run.settings))),
         table=table,
         model=family.BACKBONE,
         revision=family.REVISION,
@@ -504,6 +510,15 @@ def identity(run, table):
         context=run.context,
         worker=digest(Path(__file__)),
     )
+
+
+def shard_rows(rows, shard, shards):
+    """Contiguous row slice owned by one shard of a task."""
+    if shards == 1:
+        return rows
+    if not 0 <= shard < shards:
+        raise ValueError("Shard index out of range")
+    return rows[len(rows) * shard // shards : len(rows) * (shard + 1) // shards]
 
 
 def stored_trajectories(path):
@@ -530,6 +545,10 @@ def evaluate(run, work):
     work = Path(work)
     task = run.settings
     rows, entry = load_rows(run, task.name)
+    ident = identity(run, entry["sha256"])
+    if run.shards > 1:
+        ident["shard"] = [run.shard, run.shards]
+    rows = shard_rows(rows, run.shard, run.shards)
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(run.snapshot, local_files_only=True)
@@ -539,10 +558,10 @@ def evaluate(run, work):
     path = work / "trajectories.jsonl"
     trajectories = stored_trajectories(path)
     if path.exists():
-        if json.loads((work / "manifest.json").read_text()) != identity(run, entry["sha256"]):
+        if json.loads((work / "manifest.json").read_text()) != ident:
             raise ValueError("Incompatible trajectory resume")
     else:
-        write_json(work / "manifest.json", identity(run, entry["sha256"]))
+        write_json(work / "manifest.json", ident)
     done = {item["id"] for item in trajectories}
     if all(row["id"] in done for row in rows) and (work / "summary.json").is_file():
         return json.loads((work / "summary.json").read_text())
@@ -571,7 +590,7 @@ def evaluate(run, work):
     # Speed is summed over every timed trajectory stored so far: a retry that
     # finds its table complete still reports what was measured.
     summary = dict(
-        identity(run, entry["sha256"]),
+        ident,
         rows=len(trajectories),
         generated_this_session=len(pending),
         **summarize([item for item in trajectories if item["timed"]]),
@@ -581,6 +600,61 @@ def evaluate(run, work):
     write_json(work / "summary.json", summary)
     if task.executed:
         # Code is extracted, never executed: scoring runs in a sandbox later.
+        gold = {row["id"]: row for row in rows}
+        with (work / "generations.jsonl").open("w") as stream:
+            for item in trajectories:
+                stream.write(
+                    json.dumps(dict(item, code=code_block(item["text"]), **gold[item["id"]]), ensure_ascii=False)
+                    + "\n"
+                )
+    return summary
+
+
+def merge_shards(run, work):
+    """Combine completed row shards into the full trajectory table and summary."""
+    work = Path(work)
+    task = run.settings
+    rows, entry = load_rows(run, task.name)
+    expected = identity(run, entry["sha256"])
+    trajectories = []
+    counters = {}
+    generated = 0
+    for index, directory in enumerate(run.shard_outputs):
+        summary_path = directory / "summary.json"
+        if not summary_path.is_file():
+            raise ValueError(f"Missing shard summary {summary_path}")
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if manifest != dict(expected, shard=[index, run.shards]):
+            raise ValueError(f"Unexpected shard manifest in {directory}")
+        trajectories.extend(stored_trajectories(directory / "trajectories.jsonl"))
+        shard_summary = json.loads(summary_path.read_text())
+        generated += shard_summary.get("generated_this_session", 0)
+        for name, value in shard_summary.get("spec_counters", {}).items():
+            if name in counters and isinstance(value, list) and isinstance(counters[name], list):
+                counters[name] = [a + b for a, b in zip(counters[name], value, strict=True)]
+            elif name in counters and isinstance(value, (int, float)) and isinstance(counters[name], (int, float)):
+                counters[name] += value
+            else:
+                counters.setdefault(name, value)
+    ids = [item["id"] for item in trajectories]
+    if len(ids) != len(rows) or len(set(ids)) != len(rows) or set(ids) != {row["id"] for row in rows}:
+        raise ValueError("Shards do not cover the task rows exactly once")
+    order = {row["id"]: index for index, row in enumerate(rows)}
+    trajectories.sort(key=lambda item: order[item["id"]])
+    with (work / "trajectories.jsonl").open("w") as stream:
+        for item in trajectories:
+            stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+    summary = dict(
+        expected,
+        rows=len(trajectories),
+        generated_this_session=generated,
+        **summarize([item for item in trajectories if item["timed"]]),
+        spec_counters=counters,
+    )
+    summary.update(score(task, rows, trajectories))
+    write_json(work / "summary.json", summary)
+    write_json(work / "manifest.json", expected)
+    if task.executed:
         gold = {row["id"]: row for row in rows}
         with (work / "generations.jsonl").open("w") as stream:
             for item in trajectories:
