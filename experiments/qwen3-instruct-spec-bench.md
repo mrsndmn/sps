@@ -108,6 +108,22 @@ scoring: GSM8K 440/1319 (0.3336, same as `orthrus-31`, plain 0.3237); MATH-500 3
 (0.646, same as `orthrus-31`, plain 0.650). `capped_rate` is 0.0045, 0.108, 0.0 and
 0.002.
 
+The 300-step short on-policy export, served identically (`slot-anchored-onpolicy-short-31`,
+commit `c743ec5`; same four-row shard setup on long tasks):
+
+| Task | tok/s | Ratio to plain | Tokens per round | Accepted drafts per round | Cond. acceptance draft 1 → 2 | Accuracy |
+|---|---|---|---|---|---|---|
+| GSM8K | 99.4 | 2.20 | 3.75 | 2.75 | 0.954 → 0.760 | 0.3336 |
+| MATH-500 | 109.6 | 2.43 | 4.23 | 3.24 | 0.962 → 0.797 | 0.6460 |
+| HumanEval | 103.4 | 2.25 | 4.02 | 3.03 | 0.972 → 0.828 | — |
+| MBPP | 86.5 | 1.86 | 3.42 | 2.40 | 0.949 → 0.740 | — |
+
+The short budget keeps the first draft acceptance near the full model (0.949–0.972)
+but leaves the later drafts much weaker: 3.4–4.2 tokens per round against 5.2–7.6,
+so 1.9–2.4 times plain decoding against 3.0–4.5. The full budget moves every task
+up (GSM8K 5.54, MATH-500 7.62, HumanEval 7.19, MBPP 5.21 tokens per round). Accuracy
+is unchanged (0.3336 and 0.6460).
+
 # Changelog
 
 - 2026-12-10: Added the instruct speculative decoding benchmark — four generation tasks
@@ -176,3 +192,5 @@ scoring: GSM8K 440/1319 (0.3336, same as `orthrus-31`, plain 0.3237); MATH-500 3
   its comparison with `orthrus-31` and plain decoding.
 - 2026-12-16: Added `slot-anchored-onpolicy-short-31`, serving the short on-policy
   checkpoint with the same four shards on long tasks.
+- 2026-12-16: Recorded the short on-policy benchmark on all four tasks beside the full
+  on-policy run.
