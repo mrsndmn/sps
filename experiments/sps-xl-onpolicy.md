@@ -89,6 +89,16 @@ margin widening at later horizons. On the 32-row corpus test rows SPS keeps the
 first-horizon lead (0.891 vs 0.838) and overall agreement and tokens per round
 (+0.006 / +0.061), with higher KL against its own teacher.
 
+Validation now also records the empirical accepted-prefix distribution and
+`perfect_draft` (fraction of anchors where all eight drafts match). On the 512
+held-out rows (64 anchors each, 32768 anchors per arm) the 10x checkpoints reach
+the 8-draft ceiling on 0.787 (AR) and 0.825 (SPS) of anchors; full distributions
+for accepted drafts 0..8 are AR [0.0255, 0.0346, 0.0308, 0.0235, 0.0213, 0.0201,
+0.0252, 0.0319, 0.7872] and SPS [0.0215, 0.0356, 0.0262, 0.0203, 0.0165, 0.0162,
+0.0180, 0.0206, 0.8250]. The joint acceptance gives empirical tokens per round
+(bonus included) 8.024 (AR) and 8.149 (SPS), above the independence estimate
+6.994 / 7.233 because agreement across horizons is strongly correlated.
+
 # Conclusions
 
 On-policy training strongly improves both anchored drafters on the teachers' own
@@ -124,3 +134,6 @@ remain untested.
   3000-step 8-GPU training runs.
 - 2026-12-16: Recorded the 512-row held-out evaluation of the 10x drafters;
   the 32-row near-tie was noise and SPS leads on every horizon.
+- 2026-12-16: Added `perfect_draft`, `accepted_distribution` and
+  `tokens_per_round_empirical` to validation, and recorded the 512-row
+  accepted-draft distributions of the 10x checkpoints.

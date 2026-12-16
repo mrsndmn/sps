@@ -9,6 +9,7 @@ from datetime import timedelta
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from experiments.sps_xl_onpolicy import DATA_BYTES, DraftTrain
@@ -17,6 +18,7 @@ from workloads.adaptation.slot_anchors import (
     block_kl,
     block_targets,
     cosine_schedule,
+    teacher_logp,
     teacher_states,
 )
 from workloads.adaptation.sps_xl_anchors import (
@@ -207,8 +209,36 @@ def restore(path, draft, optimizer, run):
 
 
 @torch.no_grad()
+def acceptance_counts(student, teacher, weight, valid, chunk):
+    """Empirical counts of accepted prefix drafts per anchor (0..horizons)."""
+    batch, anchors, horizons = valid.shape
+    total = batch * anchors
+    student_flat = student.reshape(total, horizons, -1)
+    teacher_flat = teacher.reshape(total, horizons, -1)
+    valid_flat = valid.reshape(total, horizons)
+    agree = torch.zeros(total, horizons, dtype=torch.bool, device=student.device)
+    selected = valid_flat.flatten().nonzero(as_tuple=False).flatten()
+    rows_s = student_flat.reshape(total * horizons, -1)
+    rows_t = teacher_flat.reshape(total * horizons, -1)
+    flat_agree = agree.flatten()
+    for start in range(0, len(selected), chunk):
+        ids = selected[start : start + chunk]
+        logp = F.log_softmax(F.linear(rows_s[ids], weight).float(), dim=-1)
+        target = teacher_logp(rows_t[ids], weight)
+        flat_agree[ids] = logp.argmax(-1) == target.argmax(-1)
+    accepted = torch.zeros(total, dtype=torch.long, device=student.device)
+    alive = torch.ones(total, dtype=torch.bool, device=student.device)
+    for horizon in range(horizons):
+        hit = valid_flat[:, horizon] & agree[:, horizon] & alive
+        accepted += hit.long()
+        alive &= hit
+    return torch.bincount(accepted, minlength=horizons + 1)
+
+
+@torch.no_grad()
 def validate(backbone, draft, rows, masks, run, device):
     sums = torch.zeros(run.horizons, 5, dtype=torch.float64, device=device)
+    accept_counter = torch.zeros(run.horizons + 1, dtype=torch.long, device=device)
     weight = backbone.lm_head.weight
     eos = backbone.config.eos_token_id
     for start in range(0, len(rows), run.group):
@@ -221,8 +251,12 @@ def validate(backbone, draft, rows, masks, run, device):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             real, final = teacher_pass(backbone, tokens)
             hidden = draft(positions, anchors, starts, real)
+            reference = teacher_states(final, teacher)
             sums += horizon_metrics(
-                hidden, teacher_states(final, teacher), labels, weight, valid, run.chunk
+                hidden, reference, labels, weight, valid, run.chunk
+            )
+            accept_counter += acceptance_counts(
+                hidden, reference, weight, valid, run.chunk
             )
     kl, agreement, text, teacher_text, pairs = sums.cpu().unbind(1)
     total = int(pairs.sum())
@@ -230,12 +264,20 @@ def validate(backbone, draft, rows, masks, run, device):
         raise ValueError("No valid anchor pairs in the scored rows")
     rates = agreement / pairs.clamp(min=1)
     rounds = 1 + rates.cumprod(0).sum().item()
+    anchor_counts = accept_counter.cpu().tolist()
+    anchor_total = int(sum(anchor_counts))
+    distribution = [count / anchor_total for count in anchor_counts]
+    empirical_rounds = 1 + sum(index * share for index, share in enumerate(distribution))
     return dict(
         kl=float(kl.sum() / total),
         agreement=float(agreement.sum() / total),
         text_top1=float(text.sum() / total),
         teacher_top1=float(teacher_text.sum() / total),
         tokens_per_round=rounds,
+        tokens_per_round_empirical=empirical_rounds,
+        perfect_draft=distribution[-1],
+        accepted_distribution=distribution,
+        accepted_anchors=anchor_total,
         pairs=total,
         per_horizon=[
             dict(
