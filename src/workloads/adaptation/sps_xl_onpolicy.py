@@ -212,14 +212,16 @@ def select_prompts(run, work):
     np.save(work / "prompts.npy", prompts)
     np.save(work / "splits.npy", splits)
     shards = run.shards
-    train_per = run.train_prompts // shards
-    heldout_per = (run.val_prompts + run.test_prompts) // shards
+    heldout_total = run.val_prompts + run.test_prompts
     plan = [
         dict(
-            train=[index * train_per, (index + 1) * train_per],
+            train=[
+                index * run.train_prompts // shards,
+                (index + 1) * run.train_prompts // shards,
+            ],
             heldout=[
-                run.train_prompts + index * heldout_per,
-                run.train_prompts + (index + 1) * heldout_per,
+                run.train_prompts + index * heldout_total // shards,
+                run.train_prompts + (index + 1) * heldout_total // shards,
             ],
         )
         for index in range(shards)
@@ -321,7 +323,7 @@ def generate(run, work):
     """Generate greedy on-policy continuations for one arm's row shard."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    prompt_dir = run.root / "traces" / "prompts"
+    prompt_dir = run.prompts.parent
     manifest = json.loads((prompt_dir / "manifest.json").read_text())
     prompts = np.load(run.prompts)
     splits = np.load(run.splits)
@@ -428,7 +430,7 @@ def pack(run, work):
     """Pack one arm's shard traces into fixed 2048-token rows with on-policy masks."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    prompt_dir = run.root / "traces" / "prompts"
+    prompt_dir = run.prompts.parent
     manifest = json.loads((prompt_dir / "manifest.json").read_text())
     prompts = np.load(run.prompts)
     splits = np.load(run.splits)

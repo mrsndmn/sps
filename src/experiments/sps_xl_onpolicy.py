@@ -16,6 +16,9 @@ CONCURRENCY = 512
 PROMPT_TOKENS = 1024
 GENERATE_TOKENS = 1024
 TRAIN_PROMPTS = 8192
+LARGE_TAG = "10x"
+LARGE_TRAIN_PROMPTS = TRAIN_PROMPTS * 10
+LARGE_SHARDS = 12
 VAL_PROMPTS = 32
 TEST_PROMPTS = 32
 HELDOUT_PROMPTS = VAL_PROMPTS + TEST_PROMPTS
@@ -26,6 +29,14 @@ PAD_TOKEN_ID = 50303
 PREDICT_TOKEN_ID = 50257
 RUNTIME = COMMON_ROOT / "paper-sps-scale-reproduction/vllm-runtime"
 RUNTIME_COMMIT = "e22cdf4a3882bcc11a021d2cb789ded571d29f42"
+
+
+def _trace_root(root, tag):
+    return root / (f"traces-{tag}" if tag else "traces")
+
+
+def _data_root(root, tag):
+    return root / (f"data-onpolicy-{tag}" if tag else "data-onpolicy")
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,7 @@ class ExportBackbone:
 class TracePrompts:
     phase: str = "prepare"
     name: str = "prompts"
+    tag: str = ""
     gpus: int = 1
     nodes: int = 1
     data: ClassVar = DATA
@@ -73,13 +85,14 @@ class TracePrompts:
 
     @property
     def output(self):
-        return self.root / "traces" / "prompts"
+        return _trace_root(self.root, self.tag) / "prompts"
 
 
 @dataclass(frozen=True)
 class TraceShard:
     arm: str
     index: int
+    tag: str = ""
     phase: str = "trace"
     gpus: int = 1
     nodes: int = 1
@@ -97,7 +110,8 @@ class TraceShard:
 
     @property
     def name(self):
-        return f"{self.arm}-shard-{self.index}"
+        prefix = f"{self.arm}-{self.tag}" if self.tag else self.arm
+        return f"{prefix}-shard-{self.index}"
 
     @property
     def export(self):
@@ -105,48 +119,51 @@ class TraceShard:
 
     @property
     def prompts(self):
-        return self.root / "traces" / "prompts" / "prompts.npy"
+        return _trace_root(self.root, self.tag) / "prompts" / "prompts.npy"
 
     @property
     def splits(self):
-        return self.root / "traces" / "prompts" / "splits.npy"
+        return _trace_root(self.root, self.tag) / "prompts" / "splits.npy"
 
     @property
     def output(self):
-        return self.root / "traces" / self.arm / f"shard-{self.index}"
+        return _trace_root(self.root, self.tag) / self.arm / f"shard-{self.index}"
 
 
 @dataclass(frozen=True)
 class TracePack:
     arm: str
+    tag: str = ""
     phase: str = "pack"
     gpus: int = 1
     nodes: int = 1
     context: int = PROMPT_TOKENS + GENERATE_TOKENS
+    shards: int = SHARDS
     root: ClassVar = ROOT
     script: ClassVar = SCRIPT
 
     @property
     def name(self):
-        return f"pack-{self.arm}"
+        suffix = f"-{self.tag}" if self.tag else ""
+        return f"pack-{self.arm}{suffix}"
 
     @property
     def output(self):
-        return self.root / "data-onpolicy" / self.arm
+        return _data_root(self.root, self.tag) / self.arm
 
     @property
     def prompts(self):
-        return self.root / "traces" / "prompts" / "prompts.npy"
+        return _trace_root(self.root, self.tag) / "prompts" / "prompts.npy"
 
     @property
     def splits(self):
-        return self.root / "traces" / "prompts" / "splits.npy"
+        return _trace_root(self.root, self.tag) / "prompts" / "splits.npy"
 
     @property
     def shard_outputs(self):
         return tuple(
-            self.root / "traces" / self.arm / f"shard-{index}"
-            for index in range(SHARDS)
+            _trace_root(self.root, self.tag) / self.arm / f"shard-{index}"
+            for index in range(self.shards)
         )
 
 
@@ -208,6 +225,21 @@ class SpsXlOnpolicy:
             *(TraceShard(arm, index) for arm in ARMS for index in range(SHARDS)),
             *(TracePack(arm) for arm in ARMS),
             *(DraftTrain(arm) for arm in ARMS),
+            TracePrompts(
+                name="prompts-10x",
+                tag=LARGE_TAG,
+                train_prompts=LARGE_TRAIN_PROMPTS,
+                shards=LARGE_SHARDS,
+            ),
+            *(
+                TraceShard(arm, index, tag=LARGE_TAG, shards=LARGE_SHARDS)
+                for arm in ARMS
+                for index in range(LARGE_SHARDS)
+            ),
+            *(
+                TracePack(arm, tag=LARGE_TAG, shards=LARGE_SHARDS)
+                for arm in ARMS
+            ),
         ]
 
     @classmethod

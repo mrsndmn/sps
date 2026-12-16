@@ -58,6 +58,10 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         TracePack,
         DraftTrain,
         DraftTrain,
+        TracePrompts,
+        *([TraceShard] * 24),
+        TracePack,
+        TracePack,
     ]
     assert {run.name for run in configs} == {
         "export-ar",
@@ -68,6 +72,10 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         "pack-sps",
         "ar-qkvon",
         "sps-qkvon",
+        "prompts-10x",
+        *[f"{arm}-10x-shard-{index}" for arm in ARMS for index in range(12)],
+        "pack-ar-10x",
+        "pack-sps-10x",
     }
     runs = family_runs("sps-xl-onpolicy")
     assert set(runs) == {(run.name, run.phase) for run in configs}
@@ -92,6 +100,24 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
     assert table["export-sps", "prepare"].checkpoint.name.startswith("ckpt_tokens_20000145408")
     assert table["prompts", "prepare"].output.name == "prompts"
     assert table["pack-ar", "pack"].output.name == "ar"
+    large_prompts = next(
+        run for run in configs if isinstance(run, TracePrompts) and run.tag == "10x"
+    )
+    assert (
+        large_prompts.train_prompts,
+        large_prompts.val_prompts,
+        large_prompts.test_prompts,
+        large_prompts.shards,
+    ) == (81920, 32, 32, 12)
+    assert large_prompts.output.parent.name == "traces-10x"
+    large_shard = table["ar-10x-shard-0", "trace"]
+    assert large_shard.shards == 12 and large_shard.name == "ar-10x-shard-0"
+    assert large_shard.prompts.parent.parent.name == "traces-10x"
+    assert large_shard.output.parent.parent.name == "traces-10x"
+    large_pack = table["pack-sps-10x", "pack"]
+    assert large_pack.shards == 12 and len(large_pack.shard_outputs) == 12
+    assert large_pack.output.parent.name == "data-onpolicy-10x"
+    assert large_pack.prompts.parent.parent.name == "traces-10x"
 
 
 def test_requirements_gate_shards_and_packs():
@@ -114,6 +140,17 @@ def test_requirements_gate_shards_and_packs():
     assert cli.requirements(train, runs) == [
         (train.data_dir, "manifest.json"),
         (train.checkpoint.parent, train.checkpoint.name),
+    ]
+    large_shard = runs["ar-10x-shard-0", "trace"]
+    assert cli.requirements(large_shard, runs) == [
+        (large_shard.prompts.parent, "manifest.json"),
+        (large_shard.export, "export.json"),
+        (large_shard.export, "model.safetensors"),
+    ]
+    large_pack = runs["pack-ar-10x", "pack"]
+    assert cli.requirements(large_pack, runs) == [
+        (large_pack.prompts.parent, "manifest.json"),
+        *((path, "done.json") for path in large_pack.shard_outputs),
     ]
 
 
@@ -425,3 +462,31 @@ def test_eval_rows_uses_off_policy_slices_and_on_policy_masks(tmp_path):
     assert val_mask.tolist() == val_masks.tolist()
     assert test_rows.tolist() == test_tokens.tolist()
     assert test_mask.tolist() == test_masks.tolist()
+
+
+def test_uneven_shard_plan_covers_all_prompts_once(tmp_path, monkeypatch):
+    train = np.arange(1, 401, dtype=np.uint16)
+    val = np.arange(1001, 1401, dtype=np.uint16)
+    (tmp_path / "train.bin").write_bytes(train.tobytes())
+    (tmp_path / "val.bin").write_bytes(val.tobytes())
+    monkeypatch.setattr(worker, "DATA_BYTES", {"train": train.nbytes, "val": val.nbytes})
+    monkeypatch.setattr(TracePrompts, "data", tmp_path)
+    run = TracePrompts(
+        data_bytes=(train.nbytes, val.nbytes),
+        train_prompts=10,
+        val_prompts=2,
+        test_prompts=2,
+        prompt_tokens=4,
+        generate_tokens=4,
+        window_tokens=8,
+        shards=4,
+        skip_val_rows=1,
+        seed=11,
+    )
+    work = tmp_path / "work"
+    manifest = worker.select_prompts(run, work)
+    indices = []
+    for shard in range(4):
+        indices.extend(worker.shard_indices(manifest, shard).tolist())
+    assert sorted(indices) == list(range(14))
+    assert [sum(1 for i in worker.shard_indices(manifest, s) if i < 10) for s in range(4)] == [2, 3, 2, 3]
