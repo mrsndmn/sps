@@ -538,25 +538,25 @@ def test_uneven_shard_plan_covers_all_prompts_once(tmp_path, monkeypatch):
     assert [sum(1 for i in worker.shard_indices(manifest, s) if i < 10) for s in range(4)] == [2, 3, 2, 3]
 
 
-def test_acceptance_counts_requires_a_matching_prefix():
+def test_acceptance_counts_requires_a_matching_prefix_and_complete_anchors():
     from workloads.adaptation import sps_xl_onpolicy_train as trainer
 
-    hidden = torch.zeros(1, 4, 3, 4)
-    teacher = torch.zeros(1, 4, 3, 4)
+    hidden = torch.zeros(1, 5, 3, 4)
+    teacher = torch.zeros(1, 5, 3, 4)
     # one-hot logits for token 0,1,2,3 via identity lm_head
-    teacher[0, 0, :, 1] = 1.0  # anchor 0 matches all 3
-    teacher[0, 1, :, 1] = 1.0  # anchor 1 matches 1,2 but 3 invalid
-    teacher[0, 2, 0, 1] = 1.0  # anchor 2 matches h1, misses h2, matches h3 -> prefix 1
+    teacher[0, 0, :, 1] = 1.0  # complete, matches all 3 -> 3
+    teacher[0, 1, :, 1] = 1.0  # partial valid, must be excluded
+    teacher[0, 2, 0, 1] = 1.0  # complete, matches h1, misses h2, matches h3 -> 1
     teacher[0, 2, 2, 1] = 1.0
-    teacher[0, 3, :, 2] = 1.0  # anchor 3 matches all 3 with clean prefix
+    teacher[0, 3, :, 2] = 1.0  # complete, matches all 3 -> 3
+    teacher[0, 4, :, 1] = 1.0  # zero-valid anchor, must be excluded
     student = teacher.clone()
-    student[0, 0, :, 1] = 1.0
-    student[0, 1, :, 1] = 1.0
     student[0, 2, 0, 1] = 1.0
     student[0, 2, 1, 3] = 1.0
     student[0, 2, 2, 1] = 1.0
-    student[0, 3, :, 2] = 1.0
     valid = torch.tensor([[[True, True, True], [True, True, False],
-                           [True, True, True], [True, True, True]]])
+                           [True, True, True], [True, True, True],
+                           [False, False, False]]])
     counts = trainer.acceptance_counts(student, teacher, torch.eye(4), valid, 8)
-    assert counts.tolist() == [0, 1, 1, 2]
+    assert counts.tolist() == [0, 1, 0, 2]
+    assert int(counts.sum()) == 3

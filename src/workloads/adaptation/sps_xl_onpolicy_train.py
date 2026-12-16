@@ -210,14 +210,15 @@ def restore(path, draft, optimizer, run):
 
 @torch.no_grad()
 def acceptance_counts(student, teacher, weight, valid, chunk):
-    """Empirical counts of accepted prefix drafts per anchor (0..horizons)."""
+    """Accepted prefix draft counts over anchors with all horizons valid."""
     batch, anchors, horizons = valid.shape
     total = batch * anchors
     student_flat = student.reshape(total, horizons, -1)
     teacher_flat = teacher.reshape(total, horizons, -1)
     valid_flat = valid.reshape(total, horizons)
+    complete = valid_flat.all(dim=1)
     agree = torch.zeros(total, horizons, dtype=torch.bool, device=student.device)
-    selected = valid_flat.flatten().nonzero(as_tuple=False).flatten()
+    selected = (valid_flat & complete[:, None]).flatten().nonzero(as_tuple=False).flatten()
     rows_s = student_flat.reshape(total * horizons, -1)
     rows_t = teacher_flat.reshape(total * horizons, -1)
     flat_agree = agree.flatten()
@@ -229,10 +230,10 @@ def acceptance_counts(student, teacher, weight, valid, chunk):
     accepted = torch.zeros(total, dtype=torch.long, device=student.device)
     alive = torch.ones(total, dtype=torch.bool, device=student.device)
     for horizon in range(horizons):
-        hit = valid_flat[:, horizon] & agree[:, horizon] & alive
+        hit = agree[:, horizon] & alive
         accepted += hit.long()
         alive &= hit
-    return torch.bincount(accepted, minlength=horizons + 1)
+    return torch.bincount(accepted[complete], minlength=horizons + 1)
 
 
 @torch.no_grad()
@@ -266,6 +267,8 @@ def validate(backbone, draft, rows, masks, run, device):
     rounds = 1 + rates.cumprod(0).sum().item()
     anchor_counts = accept_counter.cpu().tolist()
     anchor_total = int(sum(anchor_counts))
+    if not anchor_total:
+        raise ValueError("No complete anchor drafts in the scored rows")
     distribution = [count / anchor_total for count in anchor_counts]
     empirical_rounds = 1 + sum(index * share for index, share in enumerate(distribution))
     return dict(

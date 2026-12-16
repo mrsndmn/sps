@@ -90,14 +90,16 @@ first-horizon lead (0.891 vs 0.838) and overall agreement and tokens per round
 (+0.006 / +0.061), with higher KL against its own teacher.
 
 Validation now also records the empirical accepted-prefix distribution and
-`perfect_draft` (fraction of anchors where all eight drafts match). On the 512
-held-out rows (64 anchors each, 32768 anchors per arm) the 10x checkpoints reach
-the 8-draft ceiling on 0.787 (AR) and 0.825 (SPS) of anchors; full distributions
-for accepted drafts 0..8 are AR [0.0255, 0.0346, 0.0308, 0.0235, 0.0213, 0.0201,
-0.0252, 0.0319, 0.7872] and SPS [0.0215, 0.0356, 0.0262, 0.0203, 0.0165, 0.0162,
-0.0180, 0.0206, 0.8250]. The joint acceptance gives empirical tokens per round
-(bonus included) 8.024 (AR) and 8.149 (SPS), above the independence estimate
-6.994 / 7.233 because agreement across horizons is strongly correlated.
+`perfect_draft` (fraction of anchors where all eight drafts match), restricted to
+complete anchors whose eight horizons are all valid. On the 512 held-out rows (64
+anchors each, 32313 complete AR and 32237 complete SPS anchors) the 10x
+checkpoints reach the 8-draft ceiling on 0.798 (AR) and 0.839 (SPS) of complete
+anchors; full distributions for accepted drafts 0..8 are AR [0.0142, 0.0340,
+0.0306, 0.0235, 0.0214, 0.0203, 0.0254, 0.0323, 0.7983] and SPS [0.0087, 0.0346,
+0.0257, 0.0202, 0.0166, 0.0163, 0.0182, 0.0209, 0.8386]. The joint acceptance
+gives empirical tokens per round (bonus included) 8.118 (AR) and 8.260 (SPS),
+above the independence estimate 6.994 / 7.233 because agreement across horizons is
+strongly correlated.
 
 # Conclusions
 
