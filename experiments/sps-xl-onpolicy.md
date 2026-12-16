@@ -25,10 +25,43 @@ continuations total 8.20M tokens per arm. Greedy generation reached the 1024-tok
 cap on 7978 AR and 7970 SPS prompts; the rest stopped on an emitted EOS. Artifacts
 are under `sps-xl-onpolicy-v1/` (`exports/`, `traces/`, `data-onpolicy/`).
 
+Both 300-step four-GPU training runs completed (2.34 epochs; median step 11.70 s
+for AR and 12.69 s for SPS; first-horizon sanity top-1 1.0). Validation curves on
+the on-policy rows (KL / agreement / tokens per round) rose from step 50 to 300:
+AR 1.963 / 0.456 / 3.238 to 1.092 / 0.704 / 4.712; SPS 1.694 / 0.508 / 3.640 to
+0.873 / 0.763 / 5.366. On the off-policy corpus validation rows, AR ended at
+3.081 / 0.232 / 2.098 and SPS at 3.156 / 0.243 / 2.273.
+
+Held-out results on the 32 matched on-policy test rows, with the existing
+off-policy `qkvon` 300-step controls evaluated on the same rows:
+
+| Test rows | Model | KL | Agreement | Tokens per round |
+|---|---|---|---|---|
+| on-policy | off-policy control AR | 1.999 | 0.4515 | 3.594 |
+| on-policy | off-policy control SPS | 1.825 | 0.4939 | 3.789 |
+| on-policy | on-policy trained AR | 1.027 | 0.7182 | 5.083 |
+| on-policy | on-policy trained SPS | 0.869 | 0.7600 | 5.379 |
+| corpus | on-policy trained AR | 3.091 | 0.2337 | 2.115 |
+| corpus | on-policy trained SPS | 3.130 | 0.2434 | 2.286 |
+
+On the on-policy test rows SPS leads at every horizon (agreement 0.991, 0.926,
+0.872, 0.795, 0.725, 0.653, 0.585, 0.530 against AR 0.980, 0.924, 0.850, 0.776,
+0.689, 0.590, 0.504, 0.429) and has lower KL at every horizon. On the corpus test
+rows SPS leads at horizon 1 (0.916 against 0.764) and in overall agreement and
+tokens per round, while its KL against its own teacher is higher (teachers differ
+across arms, so KL is not cross-arm comparable).
+
 # Conclusions
 
-The on-policy corpora for both XL backbones are ready for the anchored drafter
-training stage; no drafter training has been launched yet.
+On-policy training strongly improves both anchored drafters on the teachers' own
+generated distribution (AR +0.267 agreement and +1.49 tokens per round, SPS +0.266
+and +1.59 against their off-policy controls), and it raises horizon 1 on the corpus
+rows as well. SPS remains ahead of AR on both on-policy and corpus test rows, with
+the larger and consistent margin on the on-policy distribution and deeper horizons;
+the earlier off-policy finding that SPS mattered mainly at horizon 1 is no longer
+the whole picture after on-policy training. Both runs are short screens at 8
+horizons on one seed; a longer budget, the 31-horizon drafter and served decode
+speed remain untested.
 
 # Changelog
 
@@ -41,3 +74,5 @@ training stage; no drafter training has been launched yet.
   both pack jobs completed. Recorded corpus sizes and EOS statistics.
 - 2026-12-16: Added masked on-policy training of the anchored `qkvon` drafters on
   four GPUs per arm, with validation on on-policy and off-policy rows.
+- 2026-12-16: Recorded both completed 300-step runs, held-out results and the
+  off-policy `qkvon` controls evaluated on the same on-policy test rows.
