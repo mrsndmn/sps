@@ -150,6 +150,55 @@ class TracePack:
         )
 
 
+@dataclass(frozen=True)
+class DraftTrain:
+    arm: str
+    trainable: str = "qkvon"
+    phase: str = "train"
+    gpus: int = 4
+    nodes: int = 1
+    steps: int = 300
+    interval: int = 50
+    epochs: int = 3
+    horizons: int = 8
+    anchors: int = 128
+    batch: int = 64
+    group: int = 4
+    context: int = PROMPT_TOKENS + GENERATE_TOKENS
+    lr: float = 2e-4
+    betas: tuple = (0.9, 0.95)
+    decay: float = 0.0
+    warmup: float = 0.05
+    clip: float = 1.0
+    seed: int = SEED
+    val_rows: int = 32
+    chunk: int = 256
+    timeout_hours: float = 4.0
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+    corpus_dir: ClassVar = DATA
+
+    @property
+    def name(self):
+        return f"{self.arm}-{self.trainable}"
+
+    @property
+    def checkpoint(self):
+        return CHECKPOINTS[self.arm]
+
+    @property
+    def data_dir(self):
+        return self.root / "data-onpolicy" / self.arm
+
+    @property
+    def evaluation_sets(self):
+        return (("onpolicy", self.data_dir), ("corpus", self.corpus_dir))
+
+    @property
+    def output(self):
+        return self.root / "draft" / self.name / self.phase
+
+
 class SpsXlOnpolicy:
     @classmethod
     def experiment_configs(cls):
@@ -158,6 +207,7 @@ class SpsXlOnpolicy:
             TracePrompts(),
             *(TraceShard(arm, index) for arm in ARMS for index in range(SHARDS)),
             *(TracePack(arm) for arm in ARMS),
+            *(DraftTrain(arm) for arm in ARMS),
         ]
 
     @classmethod

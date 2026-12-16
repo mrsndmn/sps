@@ -12,6 +12,7 @@ src = str(Path(__file__).resolve().parents[2] / "src")
 sys.path.insert(0, src)
 from experiments.environment import PYTHON
 from experiments.sps_xl_onpolicy import (
+    DraftTrain,
     ExportBackbone,
     SpsXlOnpolicy,
     TracePack,
@@ -24,6 +25,7 @@ ACTIONS = {
     TracePrompts: "select",
     TraceShard: "generate",
     TracePack: "pack",
+    DraftTrain: "train",
 }
 
 
@@ -37,6 +39,11 @@ def requirements(run, runs):
             (run.export, "export.json"),
             (run.export, "model.safetensors"),
         ]
+    if isinstance(run, DraftTrain):
+        return [
+            (run.data_dir, "manifest.json"),
+            (run.checkpoint.parent, run.checkpoint.name),
+        ]
     return [
         (run.prompts.parent, "manifest.json"),
         *((shard, "done.json") for shard in run.shard_outputs),
@@ -45,7 +52,10 @@ def requirements(run, runs):
 
 def launch_body(run, stage):
     from orchestration import mlspace_launch as jobs
+    from experiments.job_payload import training_payload
 
+    if isinstance(run, DraftTrain):
+        return training_payload(jobs, run, stage, "xl-onpolicy")
     body = jobs.payload(
         "train", run.name, stage, "d.tarasov", "mrsndmn", training_gpus=run.gpus
     )
@@ -64,7 +74,7 @@ def main():
     parser.add_argument("name")
     parser.add_argument("phase")
     parser.add_argument("--dry", action="store_true")
-    parser.add_argument("--worker", choices=["export", "select", "generate", "pack"])
+    parser.add_argument("--worker", choices=["export", "select", "generate", "pack", "train"])
     args = parser.parse_args()
     runs = {(run.name, run.phase): run for run in SpsXlOnpolicy.experiment_configs()}
     run = runs.get((args.name, args.phase))
@@ -86,6 +96,10 @@ def main():
             return worker.select_prompts(run, work)
         if isinstance(run, TraceShard):
             return worker.generate(run, work)
+        if isinstance(run, DraftTrain):
+            from workloads.adaptation.sps_xl_onpolicy_train import train
+
+            return train(run, work)
         return worker.pack(run, work)
 
     from orchestration import mlspace_launch as jobs

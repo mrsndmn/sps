@@ -11,6 +11,10 @@ lets on-policy training improve each arm on its own generated distribution.
 (`workloads.adaptation.sps_xl_onpolicy.export_backbone`), prompt selection
 (`select_prompts`), on-policy trace shards (`generate`) and corpus packing (`pack`).
 
+Training function: `workloads.adaptation.sps_xl_onpolicy_train.train`, launched by
+the `DraftTrain` phases for the `ar` and `sps` backbones. Each arm validates on both
+its on-policy corpus and the off-policy FineWeb-Edu validation rows.
+
 # Results
 
 Both backbones were exported to bf16 vLLM directories and verified against the
@@ -35,3 +39,5 @@ training stage; no drafter training has been launched yet.
   the long-document lookahead, and export checks validate the served geometry.
 - 2026-12-16: Generated and packed both on-policy corpora; all 8 trace jobs and
   both pack jobs completed. Recorded corpus sizes and EOS statistics.
+- 2026-12-16: Added masked on-policy training of the anchored `qkvon` drafters on
+  four GPUs per arm, with validation on on-policy and off-policy rows.

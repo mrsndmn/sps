@@ -17,6 +17,7 @@ import torch
 from experiments.sps_xl_onpolicy import (
     ARMS,
     CONCURRENCY,
+    DraftTrain,
     ExportBackbone,
     SpsXlOnpolicy,
     TracePack,
@@ -55,6 +56,8 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         *([TraceShard] * 8),
         TracePack,
         TracePack,
+        DraftTrain,
+        DraftTrain,
     ]
     assert {run.name for run in configs} == {
         "export-ar",
@@ -63,12 +66,23 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         *[f"{arm}-shard-{index}" for arm in ARMS for index in range(4)],
         "pack-ar",
         "pack-sps",
+        "ar-qkvon",
+        "sps-qkvon",
     }
     runs = family_runs("sps-xl-onpolicy")
     assert set(runs) == {(run.name, run.phase) for run in configs}
     assert all((REPO / run.script).is_file() for run in runs.values())
     table = {(run.name, run.phase): run for run in configs}
-    assert all((run.gpus, run.nodes) == (1, 1) for run in configs)
+    assert all(
+        (run.gpus, run.nodes) == ((4, 1) if isinstance(run, DraftTrain) else (1, 1))
+        for run in configs
+    )
+    train = table["ar-qkvon", "train"]
+    assert (train.steps, train.interval, train.epochs, train.batch, train.group) == (300, 50, 3, 64, 4)
+    assert (train.horizons, train.anchors, train.context, train.trainable) == (8, 128, 2048, "qkvon")
+    assert train.steps * train.batch <= train.epochs * 8192
+    assert [name for name, _ in train.evaluation_sets] == ["onpolicy", "corpus"]
+    assert train.data_dir.name == "ar"
     assert all(
         (run.concurrency, run.context, run.enforce_eager) == (512, 2048, True)
         for run in configs
@@ -95,6 +109,11 @@ def test_requirements_gate_shards_and_packs():
     assert cli.requirements(pack, runs) == [
         (pack.prompts.parent, "manifest.json"),
         *( (path, "done.json") for path in pack.shard_outputs ),
+    ]
+    train = runs["ar-qkvon", "train"]
+    assert cli.requirements(train, runs) == [
+        (train.data_dir, "manifest.json"),
+        (train.checkpoint.parent, train.checkpoint.name),
     ]
 
 
@@ -125,6 +144,32 @@ def test_native_preview_matches_named_launcher_and_uses_runtime():
         worker_args = command[command.index("scripts/adaptation/sps_xl_onpolicy.py") + 1 :]
         action = {"prepare": "select" if name == "prompts" else "export", "trace": "generate", "pack": "pack"}[phase]
         assert worker_args == [name, phase, "--worker", action]
+
+
+def test_train_preview_uses_four_gpus_and_torchrun():
+    native = preview(
+        "scripts/adaptation/sps_xl_onpolicy.py",
+        "sps-qkvon",
+        "train",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    named = preview(
+        "scripts/run_train_jobs.py",
+        "--experiment",
+        "sps-xl-onpolicy/sps-qkvon",
+        "--phase",
+        "train",
+        "--dry",
+    )
+    assert native == named
+    payload = native["payload"]
+    assert payload["instance_type"] == "a100.4gpu"
+    assert "SPS_MPI_NODES" not in payload["env_variables"]
+    command = shlex.split(shlex.split(payload["script"])[-1])
+    assert command[1:5] == ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4"]
+    worker_args = command[command.index("scripts/adaptation/sps_xl_onpolicy.py") + 1 :]
+    assert worker_args == ["sps-qkvon", "train", "--worker", "train"]
 
 
 def test_export_maps_weights_and_config(tmp_path, monkeypatch):
@@ -327,3 +372,42 @@ def test_load_records_drops_a_torn_tail(tmp_path):
     good = {"index": 0, "generated_ids": [1, 2]}
     path.write_text(json.dumps(good) + "\n" + '{"index": 1, "gener')
     assert worker._load_records(path) == [good]
+
+
+def test_masked_microbatch_samples_only_on_policy_targets():
+    from workloads.adaptation import sps_xl_onpolicy_train as trainer
+
+    row = np.arange(10, dtype=np.uint16)[None]
+    mask = np.array([[0, 0, 0, 0, 1, 1, 1, 1, 1, 0]], dtype=np.uint8)
+    run = DraftTrain("ar", horizons=3, anchors=4, context=10, seed=7)
+    tokens, anchors, starts, positions, teacher, valid, labels = trainer.microbatch(
+        row, mask, 0, run, torch.device("cpu"), 50256
+    )
+    assert sorted(anchors[0].tolist()) == [3, 4, 5, 6]
+    assert starts[0].tolist() == [0, 0, 0, 0]
+    for anchor, ok, teacher_pos, gold in zip(
+        anchors[0].tolist(), valid[0].tolist(), teacher[0].tolist(), labels[0].tolist(), strict=True
+    ):
+        for horizon, (is_valid, tpos, token) in enumerate(zip(ok, teacher_pos, gold, strict=True), 1):
+            expected_valid = anchor + horizon <= 8
+            assert is_valid == expected_valid
+            assert tpos == anchor + horizon - 1
+            assert token == anchor + horizon
+
+
+def test_corpus_eval_rows_use_off_policy_split_without_mask(tmp_path):
+    from workloads.adaptation import sps_xl_onpolicy_train as trainer
+
+    run = DraftTrain("ar", val_rows=2, context=4)
+    # Exercise the local on-policy split layout and the mask-preserving loader.
+    tokens = np.arange(3 * 4, dtype=np.uint16).reshape(3, 4)
+    masks = np.zeros((3, 4), dtype=np.uint8)
+    masks[:, 1:] = 1
+    tokens.tofile(tmp_path / "val.bin")
+    masks.tofile(tmp_path / "val.mask.bin")
+    tokens[:2].tofile(tmp_path / "test.bin")
+    masks[:2].tofile(tmp_path / "test.mask.bin")
+    val_rows, val_mask = trainer.eval_rows(tmp_path, "val", run)
+    test_rows, test_mask = trainer.eval_rows(tmp_path, "test", run)
+    assert val_rows.tolist() == tokens[:2].tolist() and val_mask.tolist() == masks[:2].tolist()
+    assert test_rows.tolist() == tokens[:2].tolist() and test_mask.tolist() == masks[:2].tolist()
