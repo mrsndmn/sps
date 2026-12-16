@@ -13,11 +13,18 @@ lets on-policy training improve each arm on its own generated distribution.
 
 # Results
 
-Exports and prompts are prepared; trace generation is queued.
+Both backbones were exported to bf16 vLLM directories and verified against the
+PyTorch greedy streams on a local prompt. FineWeb-Edu prompt selection, four
+row shards per backbone and packing completed. Each arm produced 8192 train,
+32 validation and 32 test rows of 2048 tokens with on-policy masks; generated
+continuations total 8.20M tokens per arm. Greedy generation reached the 1024-token
+cap on 7978 AR and 7970 SPS prompts; the rest stopped on an emitted EOS. Artifacts
+are under `sps-xl-onpolicy-v1/` (`exports/`, `traces/`, `data-onpolicy/`).
 
 # Conclusions
 
-Pending completion of trace generation.
+The on-policy corpora for both XL backbones are ready for the anchored drafter
+training stage; no drafter training has been launched yet.
 
 # Changelog
 
@@ -26,3 +33,5 @@ Pending completion of trace generation.
 - 2026-12-16: Review fixes: only GPT-2 text tokens and EOS may be generated, an
   emitted EOS stays inside the on-policy mask, prompt windows are sampled without
   the long-document lookahead, and export checks validate the served geometry.
+- 2026-12-16: Generated and packed both on-policy corpora; all 8 trace jobs and
+  both pack jobs completed. Recorded corpus sizes and EOS statistics.
