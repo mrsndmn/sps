@@ -55,6 +55,30 @@ rows SPS leads at horizon 1 (0.916 against 0.764) and in overall agreement and
 tokens per round, while its KL against its own teacher is higher (teachers differ
 across arms, so KL is not cross-arm comparable).
 
+The 10x corpus was generated (81.55M generated tokens AR, 81.52M SPS) and
+packed into 81920 train, 32 validation and 32 test rows per arm. Both 3000-step
+runs on two nodes of four GPUs completed (2.34 epochs; median step 5.68 s AR and
+6.24 s SPS; sanity top-1 1.0). On the on-policy validation rows the gap narrowed
+steadily: tokens per round were 4.767 vs 5.302 at step 250 and 6.766 vs 6.896 at
+step 3000 (AR vs SPS); agreement 0.903 vs 0.911. On the corpus validation rows the
+final agreement was 0.260 vs 0.261 and tokens per round 2.295 vs 2.337.
+
+Held-out 10x results on the same matched test rows:
+
+| Test rows | Model | KL | Agreement | Tokens per round |
+|---|---|---|---|---|
+| on-policy | 10x AR | 0.290 | 0.9219 | 7.234 |
+| on-policy | 10x SPS | 0.282 | 0.9235 | 7.193 |
+| corpus | 10x AR | 3.018 | 0.2607 | 2.294 |
+| corpus | 10x SPS | 3.065 | 0.2665 | 2.355 |
+
+On the on-policy test rows the SPS and AR drafters are now nearly tied in overall
+agreement (+0.002) and tokens per round (-0.04); SPS has slightly lower KL (0.282
+vs 0.290). SPS still leads later horizons (horizon 8 agreement 0.880 vs 0.865),
+while AR leads horizons 2-5. On the corpus test rows SPS keeps the first-horizon
+lead (0.891 vs 0.838) and overall agreement and tokens per round (+0.006 / +0.061),
+with higher KL against its own teacher.
+
 # Conclusions
 
 On-policy training strongly improves both anchored drafters on the teachers' own
@@ -63,9 +87,12 @@ and +1.59 against their off-policy controls), and it raises horizon 1 on the cor
 rows as well. SPS remains ahead of AR on both on-policy and corpus test rows, with
 the larger and consistent margin on the on-policy distribution and deeper horizons;
 the earlier off-policy finding that SPS mattered mainly at horizon 1 is no longer
-the whole picture after on-policy training. Both runs are short screens at 8
-horizons on one seed; a longer budget, the 31-horizon drafter and served decode
-speed remain untested.
+the whole picture after on-policy training. With the 10x data and 3000-step budget, the large short-budget SPS advantage on
+the on-policy distribution largely closes: on held-out on-policy rows the two
+arms are within 0.2% agreement and AR has a 0.6% tokens-per-round edge, while SPS
+retains slightly lower KL and a small early-horizon/corpus advantage. This is
+still a one-seed, 8-horizon offline screen; the 31-horizon drafter and served
+decode speed remain untested.
 
 # Changelog
 
@@ -83,3 +110,5 @@ speed remain untested.
 - 2026-12-16: Added the tagged `10x` prompt, 12-shard-per-arm trace and pack
   stages for the enlarged training corpus.
 - 2026-12-16: Added the `10x` two-node four-GPU-per-node training stages.
+- 2026-12-16: Recorded the completed 10x trace generation, packing and both
+  3000-step 8-GPU training runs.
