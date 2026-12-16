@@ -72,12 +72,22 @@ Held-out 10x results on the same matched test rows:
 | corpus | 10x AR | 3.018 | 0.2607 | 2.294 |
 | corpus | 10x SPS | 3.065 | 0.2665 | 2.355 |
 
-On the on-policy test rows the SPS and AR drafters are now nearly tied in overall
-agreement (+0.002) and tokens per round (-0.04); SPS has slightly lower KL (0.282
-vs 0.290). SPS still leads later horizons (horizon 8 agreement 0.880 vs 0.865),
-while AR leads horizons 2-5. On the corpus test rows SPS keeps the first-horizon
-lead (0.891 vs 0.838) and overall agreement and tokens per round (+0.006 / +0.061),
-with higher KL against its own teacher.
+On the 32 matched on-policy test rows the 10x SPS and AR drafters looked nearly
+tied overall (+0.002 agreement, -0.04 tokens per round), with SPS lower KL (0.282
+vs 0.290). A larger 512-row held-out evaluation (64 anchors per row, 258931 AR and
+258342 SPS valid pairs, separate prompts drawn from the remaining val stream)
+resolves that noise and shows SPS clearly ahead:
+
+| Test rows | Model | KL | Agreement | Tokens per round |
+|---|---|---|---|---|
+| on-policy 512 | 10x AR | 0.348 | 0.9103 | 6.994 |
+| on-policy 512 | 10x SPS | 0.294 | 0.9239 | 7.233 |
+
+SPS leads on every horizon on the 512 rows (0.991/0.959/0.941/0.926/0.913/0.901/
+0.887/0.873 against AR 0.985/0.956/0.933/0.915/0.900/0.886/0.866/0.841), with the
+margin widening at later horizons. On the 32-row corpus test rows SPS keeps the
+first-horizon lead (0.891 vs 0.838) and overall agreement and tokens per round
+(+0.006 / +0.061), with higher KL against its own teacher.
 
 # Conclusions
 
@@ -87,12 +97,12 @@ and +1.59 against their off-policy controls), and it raises horizon 1 on the cor
 rows as well. SPS remains ahead of AR on both on-policy and corpus test rows, with
 the larger and consistent margin on the on-policy distribution and deeper horizons;
 the earlier off-policy finding that SPS mattered mainly at horizon 1 is no longer
-the whole picture after on-policy training. With the 10x data and 3000-step budget, the large short-budget SPS advantage on
-the on-policy distribution largely closes: on held-out on-policy rows the two
-arms are within 0.2% agreement and AR has a 0.6% tokens-per-round edge, while SPS
-retains slightly lower KL and a small early-horizon/corpus advantage. This is
-still a one-seed, 8-horizon offline screen; the 31-horizon drafter and served
-decode speed remain untested.
+the whole picture after on-policy training. With the 10x data and 3000-step budget the gap narrows relative to the 1x short
+screen but remains real: on 512 held-out on-policy rows SPS leads AR by 0.0136
+agreement, 0.239 tokens per round and lower KL, with its margin growing at deeper
+horizons; the earlier 32-row near-tie was sampling noise. This is still a
+one-seed, 8-horizon offline screen; the 31-horizon drafter and served decode speed
+remain untested.
 
 # Changelog
 
@@ -112,3 +122,5 @@ decode speed remain untested.
 - 2026-12-16: Added the `10x` two-node four-GPU-per-node training stages.
 - 2026-12-16: Recorded the completed 10x trace generation, packing and both
   3000-step 8-GPU training runs.
+- 2026-12-16: Recorded the 512-row held-out evaluation of the 10x drafters;
+  the 32-row near-tie was noise and SPS leads on every horizon.
