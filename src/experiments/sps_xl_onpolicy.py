@@ -171,6 +171,7 @@ class TracePack:
 class DraftTrain:
     arm: str
     trainable: str = "qkvon"
+    tag: str = ""
     phase: str = "train"
     gpus: int = 4
     nodes: int = 1
@@ -197,7 +198,8 @@ class DraftTrain:
 
     @property
     def name(self):
-        return f"{self.arm}-{self.trainable}"
+        suffix = f"-{self.tag}" if self.tag else ""
+        return f"{self.arm}-{self.trainable}{suffix}"
 
     @property
     def checkpoint(self):
@@ -205,7 +207,7 @@ class DraftTrain:
 
     @property
     def data_dir(self):
-        return self.root / "data-onpolicy" / self.arm
+        return _data_root(self.root, self.tag) / self.arm
 
     @property
     def evaluation_sets(self):
@@ -238,6 +240,19 @@ class SpsXlOnpolicy:
             ),
             *(
                 TracePack(arm, tag=LARGE_TAG, shards=LARGE_SHARDS)
+                for arm in ARMS
+            ),
+            *(
+                DraftTrain(
+                    arm,
+                    tag=LARGE_TAG,
+                    nodes=2,
+                    gpus=8,
+                    steps=3000,
+                    interval=250,
+                    epochs=3,
+                    timeout_hours=20.0,
+                )
                 for arm in ARMS
             ),
         ]

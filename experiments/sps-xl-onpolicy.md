@@ -15,8 +15,9 @@ Training function: `workloads.adaptation.sps_xl_onpolicy_train.train`, launched 
 the `DraftTrain` phases for the `ar` and `sps` backbones. Each arm validates on both
 its on-policy corpus and the off-policy FineWeb-Edu validation rows.
 
-The tagged `10x` trace, shard and pack configs generate an enlarged training stream
-with the same held-out prompt splits and 12 single-GPU shards per backbone.
+The tagged `10x` configs generate an enlarged training stream with the same
+held-out prompt splits and 12 single-GPU shards per backbone, then train each arm
+on two nodes of four GPUs for ten times the 1x step budget.
 
 # Results
 
@@ -81,3 +82,4 @@ speed remain untested.
   off-policy `qkvon` controls evaluated on the same on-policy test rows.
 - 2026-12-16: Added the tagged `10x` prompt, 12-shard-per-arm trace and pack
   stages for the enlarged training corpus.
+- 2026-12-16: Added the `10x` two-node four-GPU-per-node training stages.
