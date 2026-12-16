@@ -168,7 +168,7 @@ def identity(run):
     )
 
 
-def save(path, draft, optimizer, step, run):
+def save(path, draft, optimizer, step, run, pairs, sequences):
     temporary = path.with_suffix(".tmp")
     torch.save(
         dict(
@@ -180,6 +180,8 @@ def save(path, draft, optimizer, step, run):
             optimizer=optimizer.state_dict(),
             step=step,
             run=identity(run),
+            pairs=pairs,
+            sequences=sequences,
         ),
         temporary,
     )
@@ -197,7 +199,11 @@ def restore(path, draft, optimizer, run):
         for name, value in state["trainable"].items():
             names[name].copy_(value)
     optimizer.load_state_dict(state["optimizer"])
-    return state["step"]
+    return (
+        state["step"],
+        int(state.get("pairs", 0)),
+        int(state.get("sequences", 0)),
+    )
 
 
 @torch.no_grad()
@@ -297,15 +303,18 @@ def train(run: DraftTrain, work):
     )
     scheduler = cosine_schedule(optimizer, round(run.steps * run.warmup), run.steps)
     start = 0
+    base_pairs = base_sequences = 0
     if (work / "latest.pt").exists():
-        start = restore(work / "latest.pt", draft, optimizer, run)
+        start, base_pairs, base_sequences = restore(
+            work / "latest.pt", draft, optimizer, run
+        )
         for _ in range(start):
             scheduler.step()
     if pristine is not None and not torch.equal(fingerprint(backbone), pristine):
         raise RuntimeError("Backbone differs from its checkpoint after resume")
     ddp = DDP(draft, device_ids=[local], broadcast_buffers=False)
     initial = time.monotonic()
-    times, pairs, sequences = [], 0, 0
+    times, local_pairs, local_sequences = [], 0, 0
 
     for step in range(start, run.steps):
         optimizer.zero_grad(set_to_none=True)
@@ -314,8 +323,8 @@ def train(run: DraftTrain, work):
             for index in batch_rows(run, step, rank, world)
         ]
         supervised = [int(item[5].sum()) for item in micro]
-        pairs += sum(supervised)
-        sequences += len(micro)
+        local_pairs += sum(supervised)
+        local_sequences += len(micro)
         denominator = torch.tensor(sum(supervised), dtype=torch.float64, device=device)
         dist.all_reduce(denominator)
         if denominator == 0:
@@ -366,13 +375,27 @@ def train(run: DraftTrain, work):
             )
         milestone = (step + 1) % run.interval == 0 or step + 1 == run.steps
         if milestone:
+            increment = torch.tensor(
+                [local_pairs, local_sequences], dtype=torch.int64, device=device
+            )
+            dist.all_reduce(increment)
+            pairs = base_pairs + int(increment[0].item())
+            sequences = base_sequences + int(increment[1].item())
             dist.barrier()
             if rank == 0:
                 validation = {
                     name: validate(backbone, draft, *val_sets[name], run, device)
                     for name in val_sets
                 }
-                save(work / "latest.pt", draft, optimizer, step + 1, run)
+                save(
+                    work / "latest.pt",
+                    draft,
+                    optimizer,
+                    step + 1,
+                    run,
+                    pairs,
+                    sequences,
+                )
                 with (work / "metrics.jsonl").open("a") as stream:
                     stream.write(
                         json.dumps(dict(step=step + 1, validation=validation)) + "\n"
@@ -384,12 +407,18 @@ def train(run: DraftTrain, work):
         if time.monotonic() - initial > run.timeout_hours * 3600:
             raise TimeoutError(f"Drafting exceeded the {run.timeout_hours}-hour cap")
 
+    increment = torch.tensor(
+        [local_pairs, local_sequences], dtype=torch.int64, device=device
+    )
+    dist.all_reduce(increment)
+    pairs = base_pairs + int(increment[0].item())
+    sequences = base_sequences + int(increment[1].item())
     dist.barrier()
     if rank == 0:
         if not torch.equal(fingerprint(backbone), pristine):
             raise RuntimeError("Backbone changed during training")
         if not (work / "final.pt").exists():
-            save(work / "final.pt", draft, optimizer, run.steps, run)
+            save(work / "final.pt", draft, optimizer, run.steps, run, pairs, sequences)
         heldout = {
             name: validate(backbone, draft, *test_sets[name], run, device)
             for name in test_sets

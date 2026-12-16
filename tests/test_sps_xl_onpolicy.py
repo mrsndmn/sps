@@ -395,19 +395,33 @@ def test_masked_microbatch_samples_only_on_policy_targets():
             assert token == anchor + horizon
 
 
-def test_corpus_eval_rows_use_off_policy_split_without_mask(tmp_path):
+def test_eval_rows_uses_off_policy_slices_and_on_policy_masks(tmp_path):
     from workloads.adaptation import sps_xl_onpolicy_train as trainer
 
     run = DraftTrain("ar", val_rows=2, context=4)
-    # Exercise the local on-policy split layout and the mask-preserving loader.
-    tokens = np.arange(3 * 4, dtype=np.uint16).reshape(3, 4)
-    masks = np.zeros((3, 4), dtype=np.uint8)
-    masks[:, 1:] = 1
-    tokens.tofile(tmp_path / "val.bin")
-    masks.tofile(tmp_path / "val.mask.bin")
-    tokens[:2].tofile(tmp_path / "test.bin")
-    masks[:2].tofile(tmp_path / "test.mask.bin")
-    val_rows, val_mask = trainer.eval_rows(tmp_path, "val", run)
-    test_rows, test_mask = trainer.eval_rows(tmp_path, "test", run)
-    assert val_rows.tolist() == tokens[:2].tolist() and val_mask.tolist() == masks[:2].tolist()
-    assert test_rows.tolist() == tokens[:2].tolist() and test_mask.tolist() == masks[:2].tolist()
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    corpus_rows = np.arange(4 * 4, dtype=np.uint16).reshape(4, 4)
+    corpus_rows.tofile(corpus / "val.bin")
+    val_rows, val_mask = trainer.eval_rows(corpus, "val", run)
+    test_rows, test_mask = trainer.eval_rows(corpus, "test", run)
+    assert val_mask is None and test_mask is None
+    assert val_rows.tolist() == corpus_rows[:2].tolist()
+    assert test_rows.tolist() == corpus_rows[2:4].tolist()
+
+    onpolicy = tmp_path / "onpolicy"
+    onpolicy.mkdir()
+    val_tokens = np.arange(100, 100 + 2 * 4, dtype=np.uint16).reshape(2, 4)
+    test_tokens = np.arange(200, 200 + 2 * 4, dtype=np.uint16).reshape(2, 4)
+    val_masks = np.array([[0, 1, 1, 0], [0, 1, 0, 0]], dtype=np.uint8)
+    test_masks = np.array([[0, 0, 1, 1], [0, 1, 1, 1]], dtype=np.uint8)
+    val_tokens.tofile(onpolicy / "val.bin")
+    val_masks.tofile(onpolicy / "val.mask.bin")
+    test_tokens.tofile(onpolicy / "test.bin")
+    test_masks.tofile(onpolicy / "test.mask.bin")
+    val_rows, val_mask = trainer.eval_rows(onpolicy, "val", run)
+    test_rows, test_mask = trainer.eval_rows(onpolicy, "test", run)
+    assert val_rows.tolist() == val_tokens.tolist()
+    assert val_mask.tolist() == val_masks.tolist()
+    assert test_rows.tolist() == test_tokens.tolist()
+    assert test_mask.tolist() == test_masks.tolist()
