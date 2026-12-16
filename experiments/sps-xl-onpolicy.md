@@ -17,7 +17,9 @@ its on-policy corpus and the off-policy FineWeb-Edu validation rows.
 
 The tagged `10x` configs generate an enlarged training stream with the same
 held-out prompt splits and 12 single-GPU shards per backbone, then train each arm
-on two nodes of four GPUs for ten times the 1x step budget.
+on two nodes of four GPUs for ten times the 1x step budget. The `h32` variants
+reuse the 10x corpus for a 32-draft-horizon drafter on one four-GPU node, with 32
+anchors per row to keep the same anchor-horizon pair budget and attention shapes.
 
 # Results
 
@@ -139,3 +141,4 @@ remain untested.
 - 2026-12-16: Added `perfect_draft`, `accepted_distribution` and
   `tokens_per_round_empirical` to validation, and recorded the 512-row
   accepted-draft distributions of the 10x checkpoints.
+- 2026-12-17: Added 32-horizon 10x training variants (`h32`) on one four-GPU node.

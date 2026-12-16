@@ -172,6 +172,7 @@ class DraftTrain:
     arm: str
     trainable: str = "qkvon"
     tag: str = ""
+    variant: str = ""
     phase: str = "train"
     gpus: int = 4
     nodes: int = 1
@@ -199,7 +200,8 @@ class DraftTrain:
     @property
     def name(self):
         suffix = f"-{self.tag}" if self.tag else ""
-        return f"{self.arm}-{self.trainable}{suffix}"
+        variant = f"-{self.variant}" if self.variant else ""
+        return f"{self.arm}-{self.trainable}{suffix}{variant}"
 
     @property
     def checkpoint(self):
@@ -252,6 +254,24 @@ class SpsXlOnpolicy:
                     interval=250,
                     epochs=3,
                     timeout_hours=20.0,
+                )
+                for arm in ARMS
+            ),
+            # 32 horizons with 32 anchors keep the pair budget and attention shape
+            # of the 8-horizon run inside one four-GPU node.
+            *(
+                DraftTrain(
+                    arm,
+                    tag=LARGE_TAG,
+                    variant="h32",
+                    nodes=1,
+                    gpus=4,
+                    steps=3000,
+                    interval=250,
+                    epochs=3,
+                    horizons=32,
+                    anchors=32,
+                    timeout_hours=48.0,
                 )
                 for arm in ARMS
             ),
