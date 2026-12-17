@@ -66,6 +66,8 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         DraftTrain,
         DraftTrain,
         DraftTrain,
+        DraftTrain,
+        DraftTrain,
     ]
     assert {run.name for run in configs} == {
         "export-ar",
@@ -84,6 +86,8 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
         "sps-qkvon-10x",
         "ar-qkvon-10x-h32",
         "sps-qkvon-10x-h32",
+        "ar-qkvon-10x-h16",
+        "sps-qkvon-10x-h16",
     }
     runs = family_runs("sps-xl-onpolicy")
     assert set(runs) == {(run.name, run.phase) for run in configs}
@@ -149,6 +153,11 @@ def test_family_lists_export_prompts_four_shards_per_arm_and_pack():
     assert h32.steps * h32.batch <= h32.epochs * 81920
     assert h32.data_dir.parent.name == "data-onpolicy-10x"
     assert h32.output.parent.name == "ar-qkvon-10x-h32"
+    h16 = table["sps-qkvon-10x-h16", "train"]
+    assert (h16.horizons, h16.anchors, h16.batch, h16.group) == (16, 64, 64, 4)
+    assert (h16.steps, h16.interval, h16.nodes, h16.gpus) == (3000, 250, 1, 4)
+    assert h16.data_dir.parent.name == "data-onpolicy-10x"
+    assert h16.output.parent.name == "sps-qkvon-10x-h16"
 
 
 def test_requirements_gate_shards_and_packs():
@@ -267,31 +276,32 @@ def test_large_train_preview_uses_two_nodes_of_four_gpus():
     assert command[-4:] == ["ar-qkvon-10x", "train", "--worker", "train"]
 
 
-def test_h32_train_preview_uses_one_four_gpu_instance():
-    native = preview(
-        "scripts/adaptation/sps_xl_onpolicy.py",
-        "ar-qkvon-10x-h32",
-        "train",
-        "--dry",
-        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
-    )
-    named = preview(
-        "scripts/run_train_jobs.py",
-        "--experiment",
-        "sps-xl-onpolicy/ar-qkvon-10x-h32",
-        "--phase",
-        "train",
-        "--dry",
-    )
-    assert native == named
-    payload = native["payload"]
-    assert payload["instance_type"] == "a100.4gpu"
-    assert (payload["n_workers"], payload["processes_per_worker"]) == (1, 1)
-    assert "SPS_MPI_NODES" not in payload["env_variables"]
-    command = shlex.split(shlex.split(payload["script"])[-1])
-    assert command[1:5] == ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4"]
-    worker_args = command[command.index("scripts/adaptation/sps_xl_onpolicy.py") + 1 :]
-    assert worker_args == ["ar-qkvon-10x-h32", "train", "--worker", "train"]
+def test_horizon_train_preview_uses_one_four_gpu_instance():
+    for name in ("ar-qkvon-10x-h32", "sps-qkvon-10x-h16"):
+        native = preview(
+            "scripts/adaptation/sps_xl_onpolicy.py",
+            name,
+            "train",
+            "--dry",
+            env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+        )
+        named = preview(
+            "scripts/run_train_jobs.py",
+            "--experiment",
+            f"sps-xl-onpolicy/{name}",
+            "--phase",
+            "train",
+            "--dry",
+        )
+        assert native == named
+        payload = native["payload"]
+        assert payload["instance_type"] == "a100.4gpu"
+        assert (payload["n_workers"], payload["processes_per_worker"]) == (1, 1)
+        assert "SPS_MPI_NODES" not in payload["env_variables"]
+        command = shlex.split(shlex.split(payload["script"])[-1])
+        assert command[1:5] == ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4"]
+        worker_args = command[command.index("scripts/adaptation/sps_xl_onpolicy.py") + 1 :]
+        assert worker_args == [name, "train", "--worker", "train"]
 
 
 def test_export_maps_weights_and_config(tmp_path, monkeypatch):

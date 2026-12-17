@@ -275,6 +275,22 @@ class SpsXlOnpolicy:
                 )
                 for arm in ARMS
             ),
+            *(
+                DraftTrain(
+                    arm,
+                    tag=LARGE_TAG,
+                    variant="h16",
+                    nodes=1,
+                    gpus=4,
+                    steps=3000,
+                    interval=250,
+                    epochs=3,
+                    horizons=16,
+                    anchors=64,
+                    timeout_hours=48.0,
+                )
+                for arm in ARMS
+            ),
         ]
 
     @classmethod
