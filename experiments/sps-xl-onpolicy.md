@@ -105,6 +105,25 @@ gives empirical tokens per round (bonus included) 8.118 (AR) and 8.260 (SPS),
 above the independence estimate 6.994 / 7.233 because agreement across horizons is
 strongly correlated.
 
+The 32-horizon 10x runs completed (3000 steps; median step 11.29 s AR and 12.35 s
+SPS; epoch 2.34). On the 32-row held-out on-policy test sets (960 complete
+anchors per arm, 32 anchors per row):
+
+| Test rows | Model | KL | Agreement | Tokens/round (indep.) | Tokens/round (empirical) | Perfect-draft |
+|---|---|---|---|---|---|---|
+| on-policy 32 | h32 AR | 1.143 | 0.6842 | 7.181 | 16.945 | 0.241 |
+| on-policy 32 | h32 SPS | 0.955 | 0.7412 | 7.519 | 21.214 | 0.480 |
+| corpus 32 | h32 AR | 3.924 | 0.1113 | 2.131 | 2.244 | 0.000 |
+| corpus 32 | h32 SPS | 3.988 | 0.1153 | 2.280 | 2.362 | 0.000 |
+
+On the on-policy validation rows at step 3000 AR ended at 1.122 / 0.712 / 7.082
+(KL / agreement / independence tokens per round; empirical 17.771, perfect 0.303)
+and SPS at 1.066 / 0.722 / 7.359 (empirical 18.739, perfect 0.326). The per-horizon
+agreement of both h32 drafters remains well above chance through horizon 32
+(on-policy test h32 SPS 0.808 at horizon 8 and 0.657 at horizon 32; AR 0.779 and
+0.555), while the independence product substantially underestimates empirical
+joint acceptance (21.2 vs 7.5 tokens per round for SPS).
+
 # Conclusions
 
 On-policy training strongly improves both anchored drafters on the teachers' own
@@ -146,3 +165,5 @@ remain untested.
 - 2026-12-17: Added 32-horizon 10x training variants (`h32`) on one four-GPU node.
 - 2026-12-17: Added 16-horizon 10x training variants (`h16`), initially on one
   four-GPU node and restarted on two four-GPU instances per arm.
+- 2026-12-17: Recorded both completed 32-horizon 10x training runs and their
+  held-out metrics.
