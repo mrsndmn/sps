@@ -20,7 +20,8 @@ held-out prompt splits and 12 single-GPU shards per backbone, then train each ar
 on two nodes of four GPUs for ten times the 1x step budget. The `h32` variants
 reuse the 10x corpus for a 32-draft-horizon drafter on one four-GPU node, with 32
 anchors per row to keep the same anchor-horizon pair budget and attention shapes;
-the `h16` variants do the same for 16 horizons with 64 anchors per row.
+the `h16` variants do the same for 16 horizons with 64 anchors per row on two
+nodes of four GPUs each.
 
 # Results
 
@@ -143,4 +144,5 @@ remain untested.
   `tokens_per_round_empirical` to validation, and recorded the 512-row
   accepted-draft distributions of the 10x checkpoints.
 - 2026-12-17: Added 32-horizon 10x training variants (`h32`) on one four-GPU node.
-- 2026-12-17: Added 16-horizon 10x training variants (`h16`) on one four-GPU node.
+- 2026-12-17: Added 16-horizon 10x training variants (`h16`), initially on one
+  four-GPU node and restarted on two four-GPU instances per arm.
