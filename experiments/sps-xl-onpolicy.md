@@ -137,6 +137,28 @@ The 512-row result confirms the 32-row direction with smaller noise: SPS leads b
 +0.0456 agreement, 0.878 independence / 2.022 empirical tokens per round and lower
 KL, with a higher perfect-32-draft rate.
 
+The 16-horizon 10x runs completed on two four-GPU instances per arm (3000
+steps; median step 5.67 s AR and 6.21 s SPS; epoch 2.34). On the 32-row held-out
+on-policy test sets:
+
+| Test rows | Model | KL | Agreement | Tokens/round (indep.) | Tokens/round (empirical) | Perfect-draft |
+|---|---|---|---|---|---|---|
+| on-policy 32 | h16 AR | 0.621 | 0.8329 | 8.416 | 13.333 | 0.530 |
+| on-policy 32 | h16 SPS | 0.543 | 0.8599 | 8.796 | 14.124 | 0.644 |
+| corpus 32 | h16 AR | 3.571 | 0.1636 | 2.219 | 2.343 | 0.000 |
+| corpus 32 | h16 SPS | 3.629 | 0.1660 | 2.315 | 2.445 | 0.000 |
+
+On the 512-row held-out on-policy evaluation (32 anchors per row; 259086 AR and
+258593 SPS valid pairs, 16142 / 16092 complete anchors):
+
+| Test rows | Model | KL | Agreement | Tokens/round (indep.) | Tokens/round (empirical) | Perfect-draft |
+|---|---|---|---|---|---|---|
+| on-policy 512 | h16 AR | 0.705 | 0.8204 | 7.925 | 13.023 | 0.538 |
+| on-policy 512 | h16 SPS | 0.579 | 0.8542 | 8.732 | 13.817 | 0.616 |
+
+SPS leads the h16 run by +0.0338 agreement, 0.807 independence / 0.794 empirical
+tokens per round and lower KL on the 512 rows, with a higher perfect-16-draft rate.
+
 # Conclusions
 
 On-policy training strongly improves both anchored drafters on the teachers' own
@@ -181,3 +203,5 @@ remain untested.
 - 2026-12-17: Recorded both completed 32-horizon 10x training runs and their
   held-out metrics.
 - 2026-12-17: Recorded the 512-row held-out evaluation of the h32 drafters.
+- 2026-12-17: Recorded both completed h16 multi-node training runs and their
+  32-row and 512-row held-out metrics.
