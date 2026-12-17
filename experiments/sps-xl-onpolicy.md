@@ -124,6 +124,19 @@ agreement of both h32 drafters remains well above chance through horizon 32
 0.555), while the independence product substantially underestimates empirical
 joint acceptance (21.2 vs 7.5 tokens per round for SPS).
 
+The 512-row held-out on-policy evaluation of the h32 checkpoints (16 anchors per
+row, giving the same per-sequence pair budget as the h8 64-anchor evaluation;
+258351 AR and 257591 SPS valid pairs, 8020 / 7986 complete anchors):
+
+| Test rows | Model | KL | Agreement | Tokens/round (indep.) | Tokens/round (empirical) | Perfect-draft |
+|---|---|---|---|---|---|---|
+| on-policy 512 | h32 AR | 1.117 | 0.7061 | 7.152 | 18.416 | 0.356 |
+| on-policy 512 | h32 SPS | 0.942 | 0.7517 | 8.030 | 20.438 | 0.422 |
+
+The 512-row result confirms the 32-row direction with smaller noise: SPS leads by
++0.0456 agreement, 0.878 independence / 2.022 empirical tokens per round and lower
+KL, with a higher perfect-32-draft rate.
+
 # Conclusions
 
 On-policy training strongly improves both anchored drafters on the teachers' own
@@ -167,3 +180,4 @@ remain untested.
   four-GPU node and restarted on two four-GPU instances per arm.
 - 2026-12-17: Recorded both completed 32-horizon 10x training runs and their
   held-out metrics.
+- 2026-12-17: Recorded the 512-row held-out evaluation of the h32 drafters.
