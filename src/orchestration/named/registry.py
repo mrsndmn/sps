@@ -18,6 +18,7 @@ FAMILIES = {
     "xl-chat-data": "xl_chat_data:XlChatData",
     "xl-chat-train": "xl_chat_train:XlChatTrain",
     "xl-chat-eval": "xl_chat_eval:XlChatEval",
+    "xl-chat-drafter": "xl_chat_drafter:XlChatDrafter",
     "qwen3-instruct-spec-bench": "spec_bench:SpecBenchEval",
     **dict.fromkeys(WORKER_SCRIPTS, "shared"),
     "qwen3-base-long-ce": "base50",

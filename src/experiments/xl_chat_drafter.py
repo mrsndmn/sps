@@ -1,0 +1,150 @@
+"""On-policy chat traces of the instruction-tuned XL models and their anchored drafters."""
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+from experiments.launch import Launch
+from experiments.sps_xl_onpolicy import CONCURRENCY, DraftTrain, RUNTIME, RUNTIME_COMMIT
+from experiments.xl_chat_data import CONTEXT, DATASET, REVISION, ROOT, SCRIPT, SUITE
+
+ARMS = ("ar", "sps")
+SHARDS = 8
+TRAIN_PROMPTS = 150_000
+HELDOUT_PROMPTS = 64
+
+
+@dataclass(frozen=True)
+class ChatTracePrompts:
+    phase: str = "select"
+    name: str = "select"
+    gpus: int = 1
+    nodes: int = 1
+    dataset: str = DATASET
+    revision: str = REVISION
+    context: int = CONTEXT
+    max_prompt_tokens: int = CONTEXT // 2
+    train_prompts: int = TRAIN_PROMPTS
+    heldout_prompts: int = HELDOUT_PROMPTS
+    shards: int = SHARDS
+    ngram: int = 8
+    workers: int = 16
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def output(self):
+        return self.root / "traces" / "prompts"
+
+    @property
+    def prompts_file(self):
+        return self.output / "prompts.jsonl"
+
+
+@dataclass(frozen=True)
+class ChatTraceShard:
+    arm: str
+    index: int
+    phase: str = "trace"
+    gpus: int = 1
+    nodes: int = 1
+    shards: int = SHARDS
+    concurrency: int = CONCURRENCY
+    context: int = CONTEXT
+    max_tokens: int = CONTEXT // 2
+    gpu_memory_utilization: float = 0.9
+    enforce_eager: bool = True
+    runtime: ClassVar = RUNTIME
+    runtime_commit: ClassVar = RUNTIME_COMMIT
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    def __post_init__(self):
+        if self.arm not in ARMS or not 0 <= self.index < self.shards:
+            raise ValueError("Unknown arm or shard")
+
+    @property
+    def name(self):
+        return f"trace-{self.arm}-{self.index}"
+
+    @property
+    def export(self):
+        return self.root / "exports" / f"sft-{self.arm}"
+
+    @property
+    def prompts_file(self):
+        return self.root / "traces" / "prompts" / "prompts.jsonl"
+
+    @property
+    def output(self):
+        return self.root / "traces" / self.arm / f"shard-{self.index}"
+
+
+@dataclass(frozen=True)
+class ChatTracePack:
+    arm: str
+    phase: str = "pack"
+    gpus: int = 1
+    nodes: int = 1
+    shards: int = SHARDS
+    context: int = CONTEXT
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    def __post_init__(self):
+        if self.arm not in ARMS:
+            raise ValueError(f"Unknown arm {self.arm}")
+
+    @property
+    def name(self):
+        return f"pack-{self.arm}"
+
+    @property
+    def output(self):
+        return self.root / "data-onpolicy-chat" / self.arm
+
+    @property
+    def prompts_file(self):
+        return self.root / "traces" / "prompts" / "prompts.jsonl"
+
+    @property
+    def shard_outputs(self):
+        return tuple(self.root / "traces" / self.arm / f"shard-{index}" for index in range(self.shards))
+
+
+@dataclass(frozen=True)
+class ChatDraftTrain(DraftTrain):
+    """The anchored `qkvon` drafter of a chat model on its own chat traces."""
+
+    tag: str = "chat"
+    gpus: int = 4
+    nodes: int = 1
+    steps: int = 1500
+    interval: int = 250
+    epochs: int = 4
+    timeout_hours: float = 12.0
+    root: ClassVar = ROOT
+    script: ClassVar = SCRIPT
+
+    @property
+    def checkpoint(self):
+        return self.root / "sft" / self.arm / "train" / "final.pt"
+
+
+class XlChatDrafter:
+    @classmethod
+    def experiment_configs(cls):
+        return [
+            ChatTracePrompts(),
+            *(ChatTraceShard(arm, index) for arm in ARMS for index in range(SHARDS)),
+            *(ChatTracePack(arm) for arm in ARMS),
+            *(ChatDraftTrain(arm) for arm in ARMS),
+        ]
+
+    @classmethod
+    def launches(cls, family):
+        for run in cls.experiment_configs():
+            yield Launch(run.name, run.phase, run.script, (run.name, run.phase))
+
+    @classmethod
+    def launch_environment(cls, family):
+        return {"SPS_EXPERIMENT_SUITE": SUITE}

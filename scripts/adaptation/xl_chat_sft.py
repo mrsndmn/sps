@@ -1,4 +1,4 @@
-"""Launch or execute the stages of the XL chat instruction tuning: data, training, evaluation."""
+"""Launch or execute the XL chat line: corpus, SFT, loop evaluation, chat traces and drafters."""
 
 import argparse
 from dataclasses import asdict
@@ -12,16 +12,22 @@ src = str(Path(__file__).resolve().parents[2] / "src")
 sys.path.insert(0, src)
 from experiments.environment import PYTHON
 from experiments.xl_chat_data import ChatCorpus, XlChatData
+from experiments.xl_chat_drafter import ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
 from experiments.xl_chat_eval import MODELS, PROMPT_SETS, ChatExport, ChatGenerate, ChatLoops, XlChatEval
 from experiments.xl_chat_train import ChatSftTrain, XlChatTrain
 
-FAMILIES = (XlChatData, XlChatTrain, XlChatEval)
+FAMILIES = (XlChatData, XlChatTrain, XlChatEval, XlChatDrafter)
+RUNTIME_USERS = (ChatGenerate, ChatTraceShard)
 ACTIONS = {
     ChatCorpus: "prepare",
     ChatSftTrain: "train",
     ChatExport: "export",
     ChatGenerate: "generate",
     ChatLoops: "loops",
+    ChatTracePrompts: "select",
+    ChatTraceShard: "trace",
+    ChatTracePack: "pack",
+    ChatDraftTrain: "train",
 }
 
 
@@ -31,6 +37,7 @@ def all_runs():
 
 def requirements(run, runs):
     del runs
+    data = run.root / "data"
     if isinstance(run, ChatCorpus):
         return []
     if isinstance(run, ChatSftTrain):
@@ -46,24 +53,39 @@ def requirements(run, runs):
             (run.export, "export.json"),
             (run.export, "model.safetensors"),
         ]
-    return [
-        (run.root / "generations" / model / prompts, "done.json")
-        for model in MODELS
-        for prompts in PROMPT_SETS
-    ]
+    if isinstance(run, ChatLoops):
+        return [
+            (run.root / "generations" / model / prompts, "done.json")
+            for model in MODELS
+            for prompts in PROMPT_SETS
+        ]
+    if isinstance(run, ChatTracePrompts):
+        return [(data, "manifest.json"), (data, "prompts.jsonl")]
+    if isinstance(run, ChatTraceShard):
+        return [
+            (run.prompts_file.parent, run.prompts_file.name),
+            (run.export, "export.json"),
+            (run.export, "model.safetensors"),
+        ]
+    if isinstance(run, ChatTracePack):
+        return [
+            (run.prompts_file.parent, run.prompts_file.name),
+            *((shard, "done.json") for shard in run.shard_outputs),
+        ]
+    return [(run.data_dir, "manifest.json"), (run.checkpoint.parent, run.checkpoint.name)]
 
 
 def launch_body(run, stage):
     from orchestration import mlspace_launch as jobs
     from experiments.job_payload import training_payload
 
-    if isinstance(run, ChatSftTrain):
+    if isinstance(run, (ChatSftTrain, ChatDraftTrain)):
         return training_payload(jobs, run, stage, "xl-chat")
     body = jobs.payload(
         "train", run.name, stage, "d.tarasov", "mrsndmn", training_gpus=run.gpus
     )
     action = ACTIONS[type(run)]
-    python = run.runtime / "python" if isinstance(run, ChatGenerate) else PYTHON
+    python = run.runtime / "python" if isinstance(run, RUNTIME_USERS) else PYTHON
     worker = [run.script, run.name, run.phase, "--worker", action]
     body.update(
         script=shlex.join([str(python), *worker]),
@@ -77,13 +99,13 @@ def main():
     parser.add_argument("name")
     parser.add_argument("phase")
     parser.add_argument("--dry", action="store_true")
-    parser.add_argument("--worker", choices=["prepare", "train", "export", "generate", "loops"])
+    parser.add_argument("--worker", choices=["prepare", "train", "export", "generate", "loops", "select", "trace", "pack"])
     args = parser.parse_args()
     runs = {(run.name, run.phase): run for run in all_runs()}
     run = runs.get((args.name, args.phase))
     if run is None:
         parser.error("Unknown experiment")
-    if isinstance(run, ChatGenerate) and (run.runtime / "source-commit.txt").read_text().strip() != run.runtime_commit:
+    if isinstance(run, RUNTIME_USERS) and (run.runtime / "source-commit.txt").read_text().strip() != run.runtime_commit:
         raise RuntimeError("Unexpected vLLM runtime revision")
     if args.worker:
         if args.worker != ACTIONS[type(run)]:
@@ -95,10 +117,26 @@ def main():
             from workloads.data.xl_chat_corpus import prepare
 
             return prepare(run, work)
-        if isinstance(run, ChatSftTrain):
+        if isinstance(run, (ChatSftTrain,)):
             from workloads.adaptation.xl_chat_train import train
 
             return train(run, work)
+        if isinstance(run, ChatDraftTrain):
+            from workloads.adaptation.sps_xl_onpolicy_train import train
+
+            return train(run, work)
+        if isinstance(run, ChatTracePrompts):
+            from workloads.data.xl_chat_traces import select_prompts
+
+            return select_prompts(run, work)
+        if isinstance(run, ChatTraceShard):
+            from workloads.data.xl_chat_traces import generate
+
+            return generate(run, work)
+        if isinstance(run, ChatTracePack):
+            from workloads.data.xl_chat_traces import pack_traces_job
+
+            return pack_traces_job(run, work)
         from workloads.evaluation import xl_chat_eval as worker
 
         if isinstance(run, ChatExport):
@@ -116,7 +154,7 @@ def main():
         return jobs.print_preview(
             body, run.output, stage, run.phase, settings=asdict(run)
         )
-    if isinstance(run, ChatSftTrain) and not run.checkpoint.is_file():
+    if isinstance(run, (ChatSftTrain, ChatDraftTrain)) and not run.checkpoint.is_file():
         raise FileNotFoundError(f"Missing checkpoint {run.checkpoint}")
     for folder, marker in requirements(run, runs):
         if not (folder / marker).is_file():

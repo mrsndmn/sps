@@ -111,7 +111,7 @@ def select(inspected, users, forbidden_texts, run):
             break
     if len(train) < run.train_conversations:
         raise RuntimeError(f"Only {len(train)} clean train conversations for {run.train_conversations}")
-    return dict(loop=loop, validation=validation, train=train, contaminated=contaminated, candidates=len(candidates), forbidden_ngrams=len(forbidden))
+    return dict(loop=loop, validation=validation, train=train, contaminated=contaminated, candidates=len(candidates), forbidden_ngrams=len(forbidden), forbidden=forbidden)
 
 
 def pack(conversations, context):

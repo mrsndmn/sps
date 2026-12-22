@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from data.chat_template import EOS_ID, IM_END_ID, encode, encoding
+from data.chat_template import EOS_ID, IM_END_ID, encode, encode_prompt, encoding
 from experiments.xl_chat_data import ChatCorpus, XlChatData
 from experiments.xl_chat_eval import MODELS, PROMPT_SETS, ChatExport, ChatGenerate, ChatLoops, XlChatEval
 from experiments.xl_chat_train import ARMS, ChatSftTrain, XlChatTrain
@@ -252,6 +252,113 @@ def test_out_of_distribution_prompts_must_fit_the_generation_budget():
     long = [[dict(role="user", content="word " * 4000)]]
     kept, dropped = corpus_worker.fit_prompts(short + long, enc, 1024)
     assert kept == short and dropped == 1
+
+
+def test_drafter_family_lists_traces_packs_and_trainings():
+    from experiments.xl_chat_drafter import ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
+    from workloads.data import xl_chat_traces as worker
+
+    configs = XlChatDrafter.experiment_configs()
+    assert [type(run) for run in configs] == [ChatTracePrompts, *([ChatTraceShard] * 16), ChatTracePack, ChatTracePack, ChatDraftTrain, ChatDraftTrain]
+    assert [run.name for run in configs] == ["select", *[f"trace-{variant}-{index}" for variant in ("ar", "sps") for index in range(8)], "pack-ar", "pack-sps", "ar-qkvon-chat", "sps-qkvon-chat"]
+    assert set(family_runs("xl-chat-drafter")) == {(run.name, run.phase) for run in configs}
+    assert all((REPO / run.script).is_file() for run in configs)
+    select = configs[0]
+    assert (select.train_prompts, select.heldout_prompts, select.shards, select.max_prompt_tokens) == (150_000, 64, 8, 1024)
+    shard = next(run for run in configs if isinstance(run, ChatTraceShard) and run.name == "trace-sps-3")
+    assert (shard.export, shard.prompts_file.parent.name, shard.output.name, shard.output.parent.name) == (shard.root / "exports" / "sft-sps", "prompts", "shard-3", "sps")
+    pack = next(run for run in configs if isinstance(run, ChatTracePack) and run.name == "pack-ar")
+    assert pack.output == pack.root / "data-onpolicy-chat" / "ar" and len(pack.shard_outputs) == 8
+    for variant in ("ar", "sps"):
+        train = next(run for run in configs if isinstance(run, ChatDraftTrain) and run.arm == variant)
+        assert (train.tag, train.steps, train.interval, train.epochs, train.batch, train.gpus, train.nodes, train.trainable, train.horizons, train.anchors) == ("chat", 1500, 250, 4, 64, 4, 1, "qkvon", 8, 128)
+        assert train.checkpoint == train.root / "sft" / variant / "train" / "final.pt"
+        assert train.data_dir == train.root / "data-onpolicy-chat" / variant
+        assert train.output == train.root / "draft" / f"{variant}-qkvon-chat" / "train"
+        assert [name for name, _ in train.evaluation_sets] == ["onpolicy", "corpus"]
+    with pytest.raises(ValueError):
+        ChatTraceShard("ar", 8)
+    cli = _cli_module()
+    runs = {(run.name, run.phase): run for run in configs}
+    assert cli.requirements(runs["select", "select"], runs) == [(select.root / "data", "manifest.json"), (select.root / "data", "prompts.jsonl")]
+    trace = runs["trace-ar-0", "trace"]
+    assert cli.requirements(trace, runs) == [
+        (trace.prompts_file.parent, "prompts.jsonl"), (trace.export, "export.json"), (trace.export, "model.safetensors"),
+    ]
+    pack_sps = runs["pack-sps", "pack"]
+    assert cli.requirements(pack_sps, runs) == [
+        (pack_sps.prompts_file.parent, "prompts.jsonl"), *((path, "done.json") for path in pack_sps.shard_outputs),
+    ]
+    train = runs["sps-qkvon-chat", "train"]
+    assert cli.requirements(train, runs) == [(train.data_dir, "manifest.json"), (train.checkpoint.parent, "final.pt")]
+
+
+def test_drafter_previews_match_the_named_launcher():
+    for name, phase, gpus, action in (("select", "select", 1, "select"), ("trace-ar-0", "trace", 1, "trace"), ("pack-ar", "pack", 1, "pack"), ("ar-qkvon-chat", "train", 4, "train")):
+        native = preview("scripts/adaptation/xl_chat_sft.py", name, phase, "--dry", env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE))
+        named = preview("scripts/run_train_jobs.py", "--experiment", f"xl-chat-drafter/{name}", "--phase", phase, "--dry")
+        assert native == named
+        assert native["payload"]["instance_type"] == ("a100.4gpu" if gpus == 4 else "a100.1gpu")
+        command = shlex.split(shlex.split(native["payload"]["script"])[-1])
+        worker_args = command[command.index("scripts/adaptation/xl_chat_sft.py") + 1 :]
+        assert worker_args == [name, phase, "--worker", action]
+        if phase == "trace":
+            assert command[0].endswith("/vllm-runtime/python")
+        elif phase == "train":
+            assert command[:4] == [str(REPO / ".venv/bin/python"), "-m", "torch.distributed.run", "--standalone"]
+        else:
+            assert command[0].endswith("/.venv/bin/python")
+
+
+def test_trace_prompts_skip_used_groups_and_long_prompts():
+    from experiments.xl_chat_drafter import ChatTracePrompts
+    from workloads.data.xl_chat_traces import choose_trace_prompts
+
+    enc = encoding()
+    messages = {
+        0: [dict(role="user", content="alpha beta gamma delta epsilon zeta eta theta"), dict(role="assistant", content="x")],
+        1: [dict(role="user", content="same first turn"), dict(role="assistant", content="x")],
+        2: [dict(role="user", content="same first turn"), dict(role="assistant", content="y")],
+        3: [dict(role="system", content="Be brief."), dict(role="user", content="other prompt entirely"), dict(role="assistant", content="z")],
+        4: [dict(role="user", content="word " * 3000), dict(role="assistant", content="w")],
+        5: [dict(role="user", content="fifth prompt"), dict(role="assistant", content="v")],
+    }
+    users = {index: [next(m["content"] for m in turns if m["role"] == "user")] for index, turns in messages.items()}
+    candidates = [(0, "a"), (1, "b"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]
+    forbidden = corpus_worker.ngrams(users[0][0], 8)
+    chosen = choose_trace_prompts(candidates, users.get, messages.get, forbidden, enc, ChatTracePrompts(train_prompts=1, heldout_prompts=1))
+    # 0 is contaminated, 2 repeats the group of 1, 4 is too long: the groups b, c and e remain.
+    assert [(c["index"], c["group"], c["split"], c["shard"]) for c in chosen] == [(0, "b", "val", 0), (1, "c", "test", 1), (2, "e", "train", 2)]
+    assert chosen[0]["messages"][0]["content"] == "same first turn"
+    assert chosen[1]["messages"][0]["role"] == "system" and chosen[1]["messages"][-1]["content"] == "other prompt entirely"
+    assert all(record["messages"][-1]["role"] == "user" for record in chosen)
+    with pytest.raises(RuntimeError):
+        choose_trace_prompts(candidates, users.get, messages.get, forbidden, enc, ChatTracePrompts(train_prompts=5, heldout_prompts=1))
+
+
+def test_traces_pack_prompt_and_answer_with_mask_on_the_answer():
+    from workloads.data.xl_chat_traces import pack_traces
+
+    enc = encoding()
+    prompt_records = [
+        dict(index=0, split="train", messages=[dict(role="user", content="Hello there")]),
+        dict(index=1, split="train", messages=[dict(role="user", content="Second question here")]),
+        dict(index=2, split="val", messages=[dict(role="user", content="Val question")]),
+    ]
+    answers = {0: [11, 12, EOS_ID], 1: [13, 14, 15], 2: [16, 17]}
+    records_by_index = {index: dict(index=index, prompt_tokens=len(encode_prompt(p["messages"], enc)), generated_ids=answers[index]) for index, p in enumerate(prompt_records)}
+    packed = pack_traces(prompt_records, records_by_index, enc, 64)
+    tokens, masks = packed["train"]
+    assert tokens.shape[0] == 1 and masks.shape == tokens.shape == (1, 64)
+    first = tokens[0].tolist()
+    prompt0 = encode_prompt(prompt_records[0]["messages"], enc)
+    assert first[: len(prompt0)] == prompt0 and not any(masks[0].tolist()[: len(prompt0)])
+    assert first[len(prompt0): len(prompt0) + 3] == answers[0] and masks[0].tolist()[len(prompt0): len(prompt0) + 3] == [1, 1, 1]
+    assert first[len(prompt0) + 3] == EOS_ID and masks[0].tolist()[len(prompt0) + 3] == 0
+    assert packed["val"][0].shape[0] == 1 and packed["test"][0].shape[0] == 0
+    records_by_index[0]["prompt_tokens"] += 1
+    with pytest.raises(ValueError):
+        pack_traces(prompt_records, records_by_index, enc, 64)
 
 
 def test_masked_ce_matches_a_reference_and_the_causal_model_trains():
