@@ -88,3 +88,11 @@ def test_special_tokens_encode_atomically():
     assert literal in ct.decode(ids, ENC)
     with pytest.raises(ValueError):
         ct.decode([ct.PREDICT_TOKEN_ID], ENC)
+
+
+def test_literal_end_of_text_in_content_stays_text():
+    messages = chat([("Run this: print('<|endoftext|>')", "Done.")])
+    ids, _ = ct.encode(messages, ENC)
+    assert ct.EOS_ID not in ids
+    assert ct.decode(ids, ENC) == ct.render(messages)
+    assert "'<|endoftext|>'" in ct.decode(ids, ENC)

@@ -158,7 +158,7 @@ def train(run: ChatSftTrain, work):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     (tokens, mask), (val_tokens, val_mask), data_sha = corpus(run.data_dir, run)
-    if run.phase == "train" and rank == 0:
+    if run.phase == "train":
         check_probe(run)
     dist.barrier()
     steps_per_epoch = len(tokens) // run.batch
