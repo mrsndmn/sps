@@ -138,6 +138,22 @@ def fit_prompts(prompt_lists, enc, max_prompt_tokens):
     return kept, len(prompt_lists) - len(kept)
 
 
+def first_user_turns(rows):
+    """Each conversation up to and including its first user turn."""
+    turns_list = []
+    for row in rows:
+        turns = row["messages"]
+        first_user = next(i for i, m in enumerate(turns) if m["role"] == "user")
+        turns_list.append(turns[: first_user + 1])
+    return turns_list
+
+
+def ood_prompts(robots, run):
+    """The out-of-distribution prompts of a corpus and how many were too long to generate from."""
+    kept, dropped = fit_prompts(first_user_turns(robots), encoding(), run.max_prompt_tokens)
+    return kept[: run.ood_prompts], dropped
+
+
 def percentiles(values):
     array = np.asarray(values, dtype=np.float64)
     return dict(count=int(len(array)), min=float(array.min()), p25=float(np.percentile(array, 25)), median=float(np.percentile(array, 50)), p75=float(np.percentile(array, 75)), p90=float(np.percentile(array, 90)), max=float(array.max()))
@@ -162,14 +178,8 @@ def prepare(run, work):
     users = [user_texts(m) if row["reason"] is None else [] for m, row in zip(messages, inspected, strict=True)]
 
     robots = load_dataset(run.no_robots, revision=run.no_robots_revision, split="test")
-    robot_prompts = []
-    for row in robots:
-        turns = row["messages"]
-        first_user = next(i for i, m in enumerate(turns) if m["role"] == "user")
-        robot_prompts.append(turns[: first_user + 1])
-    ood_prompts, ood_dropped = fit_prompts(robot_prompts, encoding(), run.max_prompt_tokens)
-    ood_prompts = ood_prompts[: run.ood_prompts]
-    forbidden_texts = [text for turns in ood_prompts for text in user_texts(turns)]
+    ood, ood_dropped = ood_prompts(robots, run)
+    forbidden_texts = [text for turns in ood for text in user_texts(turns)]
 
     chosen = select(inspected, users, forbidden_texts, run)
     order = chosen["train"] + chosen["validation"]
@@ -188,7 +198,7 @@ def prepare(run, work):
         dict(index=index, source="smoltalk", messages=messages[item][:-1], group=inspected[item]["group"])
         for index, item in enumerate(chosen["loop"])
     ]
-    ood_records = [dict(index=index, source="no_robots", messages=turns) for index, turns in enumerate(ood_prompts)]
+    ood_records = [dict(index=index, source="no_robots", messages=turns) for index, turns in enumerate(ood)]
     for name, records in (("prompts.jsonl", loop_records), ("prompts-no-robots.jsonl", ood_records)):
         with (work / name).open("w") as stream:
             for record in records:
@@ -211,7 +221,7 @@ def prepare(run, work):
             seen=len(inspected), **reasons, heldout=len(chosen["loop"]) + len(chosen["validation"]),
             train_candidates=chosen["candidates"], train=len(chosen["train"]), contaminated=chosen["contaminated"],
             forbidden_ngrams=chosen["forbidden_ngrams"], validation=len(chosen["validation"]),
-            loop_prompts=len(chosen["loop"]), ood_prompts=len(ood_prompts), ood_prompts_dropped=ood_dropped,
+            loop_prompts=len(chosen["loop"]), ood_prompts=len(ood), ood_prompts_dropped=ood_dropped,
         ),
         rows={split: files[split]["rows"] for split in files},
         supervised_tokens={split: files[split]["supervised_tokens"] for split in files},

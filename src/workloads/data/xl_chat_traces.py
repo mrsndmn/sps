@@ -10,19 +10,20 @@ from data.chat_template import encode_prompt, encoding, template_digest
 from experiments.xl_chat_data import ChatCorpus
 from experiments.xl_chat_drafter import ChatTracePrompts
 from workloads.adaptation.sps_xl_onpolicy import register_vllm_models
-from workloads.data.xl_chat_corpus import INSPECT_KEYS, inspect_batch, ngrams, pack, select, user_texts
+from workloads.data.xl_chat_corpus import INSPECT_KEYS, inspect_batch, ngrams, ood_prompts, pack, select, user_texts
 from workloads.evaluation.paper_benchmarks import digest, write_json
 from workloads.evaluation.xl_chat_eval import ALLOWED_TOKENS, BATCH, STOP_IDS, records
 
 SPLITS = ("train", "val", "test")
 
 
-def choose_trace_prompts(candidates, users_of, messages_of, forbidden, enc, run):
+def choose_trace_prompts(candidates, users_of, messages_of, forbidden, enc, run, used_groups=()):
     """Fresh chat prompts in conversation-hash order: one per group, decontaminated, short enough.
 
-    The first `heldout_prompts` go to validation and the next ones to test; the rest train.
+    No group that the SFT corpus used for training or held out is reused. The first
+    `heldout_prompts` go to validation and the next ones to test; the rest train.
     """
-    chosen, seen = [], set()
+    chosen, seen = [], set(used_groups)
     wanted = run.heldout_prompts * 2 + run.train_prompts
     for index in candidates:
         group = index[1]
@@ -66,17 +67,16 @@ def select_prompts(run: ChatTracePrompts, work):
     messages = dataset["messages"]
     users = [user_texts(m) if row["reason"] is None else [] for m, row in zip(messages, inspected, strict=True)]
     robots = load_dataset(corpus.no_robots, revision=corpus.no_robots_revision, split="test")
-    forbidden_texts = []
-    for row in robots:
-        first_user = next(i for i, m in enumerate(row["messages"]) if m["role"] == "user")
-        forbidden_texts += user_texts(row["messages"][: first_user + 1])
+    ood, _ = ood_prompts(robots, corpus)
+    forbidden_texts = [text for turns in ood for text in user_texts(turns)]
     chosen = select(inspected, users, forbidden_texts, corpus)
     used = set(chosen["train"]) | set(chosen["loop"]) | set(chosen["validation"])
+    used_groups = {inspected[index]["group"] for index in used}
     candidates = sorted(
         ((index, inspected[index]["group"]) for index, row in enumerate(inspected) if row["reason"] is None and index not in used),
         key=lambda item: inspected[item[0]]["conversation"],
     )
-    prompts = choose_trace_prompts(candidates, lambda i: users[i], lambda i: messages[i], chosen["forbidden"], encoding(), run)
+    prompts = choose_trace_prompts(candidates, lambda i: users[i], lambda i: messages[i], chosen["forbidden"], encoding(), run, used_groups)
     with (work / "prompts.jsonl").open("w") as stream:
         for record in prompts:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -84,7 +84,7 @@ def select_prompts(run: ChatTracePrompts, work):
     manifest = dict(
         dataset=run.dataset, revision=run.revision, template_digest=template_digest(), context=run.context,
         max_prompt_tokens=run.max_prompt_tokens, shards=run.shards, ngram=run.ngram,
-        sft_train=len(chosen["train"]), unused_candidates=len(candidates), counts=dict(splits),
+        sft_train=len(chosen["train"]), used_groups=len(used_groups), unused_candidates=len(candidates), counts=dict(splits),
         sizes={"prompts.jsonl": (work / "prompts.jsonl").stat().st_size},
         sha256={"prompts.jsonl": digest(work / "prompts.jsonl")},
     )

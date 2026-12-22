@@ -332,6 +332,9 @@ def test_trace_prompts_skip_used_groups_and_long_prompts():
     assert chosen[0]["messages"][0]["content"] == "same first turn"
     assert chosen[1]["messages"][0]["role"] == "system" and chosen[1]["messages"][-1]["content"] == "other prompt entirely"
     assert all(record["messages"][-1]["role"] == "user" for record in chosen)
+    # A group the SFT corpus trained on is never reused, even through a clean sibling conversation.
+    reused = choose_trace_prompts(candidates, users.get, messages.get, set(), enc, ChatTracePrompts(train_prompts=0, heldout_prompts=1), used_groups={"b", "c"})
+    assert [record["group"] for record in reused] == ["a", "e"]
     with pytest.raises(RuntimeError):
         choose_trace_prompts(candidates, users.get, messages.get, forbidden, enc, ChatTracePrompts(train_prompts=5, heldout_prompts=1))
 
