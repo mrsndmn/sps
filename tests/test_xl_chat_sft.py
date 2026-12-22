@@ -244,6 +244,9 @@ def test_generation_allows_no_predict_token_and_survives_a_torn_record(tmp_path)
     path.write_text('{"index": 0}\n{"index": 1\n{"index": 2}\n')
     with pytest.raises(json.JSONDecodeError):
         records(path)
+    # Unicode line separators inside a JSON string are text, not record boundaries.
+    path.write_text('{"index": 0, "text": "a b c\x85d"}\n{"index": 1}\n')
+    assert [row["index"] for row in records(path)] == [0, 1]
 
 
 def test_out_of_distribution_prompts_must_fit_the_generation_budget():

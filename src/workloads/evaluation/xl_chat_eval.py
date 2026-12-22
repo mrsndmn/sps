@@ -22,8 +22,12 @@ def export(run, work):
 
 
 def records(path):
-    """JSON lines of a record file; a torn final line from a crashed append is dropped."""
-    lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
+    """JSON lines of a record file; a torn final line from a crashed append is dropped.
+
+    Lines split on `\\n` only: JSON strings never hold a raw newline, but chat text can hold
+    Unicode line separators that `str.splitlines()` would cut.
+    """
+    lines = [line for line in Path(path).read_text().split("\n") if line.strip()]
     rows = []
     for index, line in enumerate(lines):
         try:
