@@ -116,10 +116,15 @@ def epoch_order(rows, epoch, seed):
     return np.random.default_rng(seed + epoch).permutation(rows)
 
 
+def canonical(recipe):
+    """The recipe as JSON sees it: tuples become lists, so a written probe compares equal."""
+    return json.loads(json.dumps(recipe))
+
+
 def check_probe(run):
     """The train phase opens only after a probe of the same recipe, template and corpus."""
     probe = json.loads((run.root / "sft" / run.arm / "probe" / "probe.json").read_text())
-    if probe["recipe"] != run.recipe() or probe["template_digest"] != template_digest():
+    if probe["recipe"] != canonical(run.recipe()) or probe["template_digest"] != template_digest():
         raise RuntimeError("The probe ran with another recipe or template")
     if probe["data_sha256"] != {name: digest(run.data_dir / name) for name in CORPUS_FILES}:
         raise RuntimeError("The probe ran on another corpus")

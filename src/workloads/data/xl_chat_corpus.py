@@ -132,6 +132,12 @@ def pack(conversations, context):
     return np.asarray(rows, dtype=np.uint16), np.asarray(masks, dtype=np.uint8)
 
 
+def fit_prompts(prompt_lists, enc, max_prompt_tokens):
+    """The prompts whose rendered generation prompt fits the budget, and how many do not."""
+    kept = [turns for turns in prompt_lists if len(encode_prompt(turns, enc)) <= max_prompt_tokens]
+    return kept, len(prompt_lists) - len(kept)
+
+
 def percentiles(values):
     array = np.asarray(values, dtype=np.float64)
     return dict(count=int(len(array)), min=float(array.min()), p25=float(np.percentile(array, 25)), median=float(np.percentile(array, 50)), p75=float(np.percentile(array, 75)), p90=float(np.percentile(array, 90)), max=float(array.max()))
@@ -156,11 +162,12 @@ def prepare(run, work):
     users = [user_texts(m) if row["reason"] is None else [] for m, row in zip(messages, inspected, strict=True)]
 
     robots = load_dataset(run.no_robots, revision=run.no_robots_revision, split="test")
-    ood_prompts = []
+    robot_prompts = []
     for row in robots:
         turns = row["messages"]
         first_user = next(i for i, m in enumerate(turns) if m["role"] == "user")
-        ood_prompts.append(turns[: first_user + 1])
+        robot_prompts.append(turns[: first_user + 1])
+    ood_prompts, ood_dropped = fit_prompts(robot_prompts, encoding(), run.max_prompt_tokens)
     ood_prompts = ood_prompts[: run.ood_prompts]
     forbidden_texts = [text for turns in ood_prompts for text in user_texts(turns)]
 
@@ -204,7 +211,7 @@ def prepare(run, work):
             seen=len(inspected), **reasons, heldout=len(chosen["loop"]) + len(chosen["validation"]),
             train_candidates=chosen["candidates"], train=len(chosen["train"]), contaminated=chosen["contaminated"],
             forbidden_ngrams=chosen["forbidden_ngrams"], validation=len(chosen["validation"]),
-            loop_prompts=len(chosen["loop"]), ood_prompts=len(ood_prompts),
+            loop_prompts=len(chosen["loop"]), ood_prompts=len(ood_prompts), ood_prompts_dropped=ood_dropped,
         ),
         rows={split: files[split]["rows"] for split in files},
         supervised_tokens={split: files[split]["supervised_tokens"] for split in files},

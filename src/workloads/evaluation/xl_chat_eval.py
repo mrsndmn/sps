@@ -5,14 +5,14 @@ import time
 
 import numpy as np
 
-from data.chat_template import EOS_ID, IM_END_ID, IM_START_ID, decode, encode_prompt, encoding
+from data.chat_template import EOS_ID, IM_END_ID, IM_START_ID, PREDICT_TOKEN_ID, decode, encode_prompt, encoding
 from experiments.xl_chat_eval import MODELS, PROMPT_SETS
 from workloads.adaptation.sps_xl_onpolicy import export_backbone, register_vllm_models
 from workloads.evaluation.loops import record_metrics, summarize
 from workloads.evaluation.paper_benchmarks import write_json
 
 # GPT-2 text, `<|endoftext|>`, `<|im_start|>` and `<|im_end|>`: never the predict token or padding.
-ALLOWED_TOKENS = list(range(IM_END_ID + 1))
+ALLOWED_TOKENS = [token for token in range(IM_END_ID + 1) if token != PREDICT_TOKEN_ID]
 STOP_IDS = [IM_END_ID, EOS_ID]
 BATCH = 128
 
@@ -22,7 +22,16 @@ def export(run, work):
 
 
 def records(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    """JSON lines of a record file; a torn final line from a crashed append is dropped."""
+    lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
+    rows = []
+    for index, line in enumerate(lines):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            if index != len(lines) - 1:
+                raise
+    return rows
 
 
 def generate(run, work):
@@ -76,12 +85,13 @@ def generate(run, work):
             for prompt, item, response in zip(batch, inputs, outputs, strict=True):
                 out, = response.outputs
                 ids = list(out.token_ids)
-                # vLLM keeps the stop token at the end of `token_ids` and names it in `stop_reason`.
+                # vLLM keeps the stop token at the end of `token_ids` and names it in `stop_reason`;
+                # a stop without either is the model's own `<|endoftext|>` (not returned as a token).
                 stop = None
                 if out.finish_reason == "stop":
                     named = out.stop_reason if isinstance(out.stop_reason, int) else None
                     last = ids[-1] if ids and ids[-1] in STOP_IDS else None
-                    stop = named or last or IM_END_ID
+                    stop = named if named in STOP_IDS else last if last in STOP_IDS else EOS_ID
                 record = dict(
                     index=prompt["index"],
                     source=prompt["source"],

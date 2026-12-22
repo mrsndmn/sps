@@ -208,6 +208,52 @@ def test_loop_detector_finds_exact_periodic_suffixes():
     assert summarize([]) == dict(records=0)
 
 
+def test_check_probe_compares_the_written_recipe_and_corpus(tmp_path, monkeypatch):
+    from data.chat_template import template_digest
+    from workloads.adaptation.xl_chat_train import CORPUS_FILES, check_probe
+    from workloads.evaluation.paper_benchmarks import digest, write_json
+
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in CORPUS_FILES:
+        (data / name).write_bytes(name.encode())
+    monkeypatch.setattr(ChatSftTrain, "root", tmp_path)
+    monkeypatch.setattr(ChatSftTrain, "data_dir", property(lambda self: data))
+    run = ChatSftTrain("ar", "train")
+    probe = tmp_path / "sft" / "ar" / "probe"
+    probe.mkdir(parents=True)
+    write_json(probe / "probe.json", dict(recipe=run.recipe(), template_digest=template_digest(), data_sha256={name: digest(data / name) for name in CORPUS_FILES}))
+    assert check_probe(run)["recipe"]["betas"] == [0.9, 0.95]
+    write_json(probe / "probe.json", dict(recipe=replace(run, lr=1e-5).recipe(), template_digest=template_digest(), data_sha256={name: digest(data / name) for name in CORPUS_FILES}))
+    with pytest.raises(RuntimeError):
+        check_probe(run)
+    write_json(probe / "probe.json", dict(recipe=run.recipe(), template_digest=template_digest(), data_sha256={name: "stale" for name in CORPUS_FILES}))
+    with pytest.raises(RuntimeError):
+        check_probe(run)
+
+
+def test_generation_allows_no_predict_token_and_survives_a_torn_record(tmp_path):
+    from data.chat_template import EOS_ID, IM_END_ID, PREDICT_TOKEN_ID
+    from workloads.evaluation.xl_chat_eval import ALLOWED_TOKENS, records
+
+    assert PREDICT_TOKEN_ID not in ALLOWED_TOKENS and {EOS_ID, IM_END_ID} <= set(ALLOWED_TOKENS)
+    assert len(ALLOWED_TOKENS) == IM_END_ID + 1 - 1
+    path = tmp_path / "records.jsonl"
+    path.write_text('{"index": 0}\n{"index": 1}\n{"index": 2\n')
+    assert [row["index"] for row in records(path)] == [0, 1]
+    path.write_text('{"index": 0}\n{"index": 1\n{"index": 2}\n')
+    with pytest.raises(json.JSONDecodeError):
+        records(path)
+
+
+def test_out_of_distribution_prompts_must_fit_the_generation_budget():
+    enc = encoding()
+    short = [[dict(role="user", content="Hello there, how are you today?")]]
+    long = [[dict(role="user", content="word " * 4000)]]
+    kept, dropped = corpus_worker.fit_prompts(short + long, enc, 1024)
+    assert kept == short and dropped == 1
+
+
 def test_masked_ce_matches_a_reference_and_the_causal_model_trains():
     torch.manual_seed(0)
     model = CausalModel(CausalConfig(use_triton_full_attention=False, **DIM))
