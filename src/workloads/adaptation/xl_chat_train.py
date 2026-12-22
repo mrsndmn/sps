@@ -129,7 +129,7 @@ def check_probe(run):
 def save(path, backbone, spec, run, step, data_sha, checkpoint_sha, optimizer=None, bf16=False):
     """A pretraining-format checkpoint (config spec and bare model keys) plus its provenance."""
     model = {
-        name: (value.to(torch.bfloat16) if bf16 else value)
+        name: value.detach().to("cpu", torch.bfloat16 if bf16 else torch.float32)
         for name, value in backbone.state_dict().items()
     }
     payload = dict(
@@ -151,11 +151,14 @@ def train(run: ChatSftTrain, work):
     if world != run.gpus * run.nodes:
         raise ValueError("Unexpected batch topology")
     work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
     (tokens, mask), (val_tokens, val_mask), data_sha = corpus(run.data_dir, run)
     if run.phase == "train" and rank == 0:
         check_probe(run)
     dist.barrier()
     steps_per_epoch = len(tokens) // run.batch
+    if steps_per_epoch == 0:
+        raise ValueError(f"The corpus has {len(tokens)} rows, fewer than one batch of {run.batch}")
     steps = run.probe_steps if run.phase == "probe" else run.epochs * steps_per_epoch
     if steps < run.probe_steps:
         raise ValueError("The corpus has fewer rows than the probe needs")

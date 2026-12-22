@@ -76,9 +76,12 @@ def generate(run, work):
             for prompt, item, response in zip(batch, inputs, outputs, strict=True):
                 out, = response.outputs
                 ids = list(out.token_ids)
+                # vLLM keeps the stop token at the end of `token_ids` and names it in `stop_reason`.
                 stop = None
                 if out.finish_reason == "stop":
-                    stop = EOS_ID if ids and ids[-1] == EOS_ID else IM_END_ID
+                    named = out.stop_reason if isinstance(out.stop_reason, int) else None
+                    last = ids[-1] if ids and ids[-1] in STOP_IDS else None
+                    stop = named or last or IM_END_ID
                 record = dict(
                     index=prompt["index"],
                     source=prompt["source"],
@@ -86,7 +89,6 @@ def generate(run, work):
                     generated_ids=ids,
                     finish_reason=out.finish_reason,
                     stop_token=stop,
-                    stop_reason=None if out.stop_reason is None else str(out.stop_reason),
                 )
                 lines.append(json.dumps(record) + "\n")
             with out_file.open("a") as stream:
