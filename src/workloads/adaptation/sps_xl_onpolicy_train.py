@@ -419,7 +419,8 @@ def train(run: DraftTrain, work):
                 json.dumps(
                     dict(
                         step=step + 1,
-                        kl=float(summed / denominator),
+                        objective=loss_kind,
+                        loss=float(summed / denominator),
                         seconds=elapsed,
                         gradient_norm=norm.item(),
                     )
