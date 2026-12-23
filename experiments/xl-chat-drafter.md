@@ -48,15 +48,37 @@ answer, 64 anchors per row, about 258k pairs per arm) ties the two drafters:
 The SPS chat model's answers on these prompts are shorter (median 188 against 212 tokens), loop
 in 6.6% against 9.4% of the prompts and stop on `<|im_end|>` in 90.8% against 87.9%.
 
+The h32 drafters (32 horizons, 32 anchors per row, the same traces, 1,500 steps on two nodes of
+four GPUs at 5.6 s and 6.2 s per step) end at on-policy validation agreement 0.230 (AR) and 0.236
+(SPS) with 4.8 and 5.4 empirical tokens per round. The same 512-prompt evaluation with 16 anchors
+and 32 horizons per row gives:
+
+| Drafter | KL | Agreement | Tokens/round (indep.) | Tokens/round (empirical) | Perfect-draft (32 of 32) | Agreement at h1, h2, h4, h8, h16, h32 |
+|---|---|---|---|---|---|---|
+| AR h8 | 1.608 | 0.5742 | 3.63 | 4.83 | 0.193 | 0.935, 0.774, 0.660, 0.330, —, — |
+| SPS h8 | 1.598 | 0.5744 | 3.63 | 4.82 | 0.192 | 0.939, 0.772, 0.656, 0.332, —, — |
+| AR h32 | 3.150 | 0.2718 | 3.27 | 5.48 | 0.041 | 0.923, 0.725, 0.466, 0.264, 0.162, 0.159 |
+| SPS h32 | 3.190 | 0.2647 | 3.30 | 5.17 | 0.029 | 0.932, 0.723, 0.477, 0.265, 0.164, 0.135 |
+
+On the corpus rows the h32 drafters agree in 0.106 and 0.108 of the pairs (2.2 and 2.3 tokens per
+round).
+
 # Conclusions
 
 On chat traces free of loops the two drafters are indistinguishable at this budget: the 512-prompt
 evaluation gives 0.5742 against 0.5744 agreement and the same tokens per round, so the 0.041
 margin of the 20-row held-out set was sampling noise, as the tie on the validation rows already
-suggested. On real text the two are within 0.006 agreement. The chat drafters take 4.8 tokens per
-round where the base-model drafters on looping traces took about 8 and on real text about 2.3.
-SPS pretraining lowers the chat model's own NLL (1.023 against 1.056) and its loop rate, but it
-does not make its drafter accept more at 1,500 steps and one seed.
+suggested. The h32 drafters tie as well (0.2718 against 0.2647, 5.5 against 5.2 empirical tokens
+per round, the AR excess coming from perfect 32-token drafts inside its more frequent loops). On
+real text every pair is within 0.006 agreement. The chat drafters take 4.8 tokens per round where
+the base-model drafters on looping traces took about 8 and on real text about 2.3. SPS
+pretraining lowers the chat model's own NLL (1.023 against 1.056) and its loop rate, but it does
+not make its drafter accept more at 1,500 steps and one seed, at 8 or at 32 horizons.
+
+Going from 8 to 32 horizons at the same pair budget costs the early horizons (agreement at
+horizon 8 falls from 0.33 to 0.26) and buys 0.35 to 0.65 empirical tokens per round, with deep
+agreement flattening near 0.15; the draft pass of a round grows four times. On chat answers h8
+is the better operating point.
 
 # Changelog
 
@@ -68,3 +90,4 @@ does not make its drafter accept more at 1,500 steps and one seed.
 - 2026-12-23: Recorded the 512-prompt evaluation that ties the two drafters.
 - 2026-12-23: Added the h32 variants `ar-qkvon-chat-h32` and `sps-qkvon-chat-h32`: 32 horizons
   with 32 anchors per row on the same chat traces, 1500 steps, two nodes of four GPUs per arm.
+- 2026-12-23: Recorded both h32 runs and their 512-prompt evaluation.
