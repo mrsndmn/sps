@@ -138,6 +138,9 @@ class XlChatDrafter:
             *(ChatTraceShard(arm, index) for arm in ARMS for index in range(SHARDS)),
             *(ChatTracePack(arm) for arm in ARMS),
             *(ChatDraftTrain(arm) for arm in ARMS),
+            # 32 horizons with 32 anchors keep the pair budget and attention shape of the h8 run;
+            # the wider drafter runs on two nodes of four GPUs.
+            *(ChatDraftTrain(arm, variant="h32", horizons=32, anchors=32, gpus=8, nodes=2) for arm in ARMS),
         ]
 
     @classmethod

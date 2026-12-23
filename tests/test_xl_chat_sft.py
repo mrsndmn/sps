@@ -262,8 +262,8 @@ def test_drafter_family_lists_traces_packs_and_trainings():
     from workloads.data import xl_chat_traces as worker
 
     configs = XlChatDrafter.experiment_configs()
-    assert [type(run) for run in configs] == [ChatTracePrompts, *([ChatTraceShard] * 16), ChatTracePack, ChatTracePack, ChatDraftTrain, ChatDraftTrain]
-    assert [run.name for run in configs] == ["select", *[f"trace-{variant}-{index}" for variant in ("ar", "sps") for index in range(8)], "pack-ar", "pack-sps", "ar-qkvon-chat", "sps-qkvon-chat"]
+    assert [type(run) for run in configs] == [ChatTracePrompts, *([ChatTraceShard] * 16), ChatTracePack, ChatTracePack, *([ChatDraftTrain] * 4)]
+    assert [run.name for run in configs] == ["select", *[f"trace-{variant}-{index}" for variant in ("ar", "sps") for index in range(8)], "pack-ar", "pack-sps", "ar-qkvon-chat", "sps-qkvon-chat", "ar-qkvon-chat-h32", "sps-qkvon-chat-h32"]
     assert set(family_runs("xl-chat-drafter")) == {(run.name, run.phase) for run in configs}
     assert all((REPO / run.script).is_file() for run in configs)
     select = configs[0]
@@ -279,6 +279,10 @@ def test_drafter_family_lists_traces_packs_and_trainings():
         assert train.data_dir == train.root / "data-onpolicy-chat" / variant
         assert train.output == train.root / "draft" / f"{variant}-qkvon-chat" / "train"
         assert [name for name, _ in train.evaluation_sets] == ["onpolicy", "corpus"]
+        wide = next(run for run in configs if isinstance(run, ChatDraftTrain) and run.name == f"{variant}-qkvon-chat-h32")
+        assert (wide.horizons, wide.anchors, wide.steps, wide.batch, wide.gpus, wide.nodes, wide.variant) == (32, 32, 1500, 64, 8, 2, "h32")
+        assert wide.horizons * wide.anchors == train.horizons * train.anchors
+        assert wide.output == wide.root / "draft" / f"{variant}-qkvon-chat-h32" / "train" and wide.data_dir == train.data_dir
     with pytest.raises(ValueError):
         ChatTraceShard("ar", 8)
     cli = _cli_module()

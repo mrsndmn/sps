@@ -66,3 +66,5 @@ does not make its drafter accept more at 1,500 steps and one seed.
   (1500 steps, batch 64) on 4 GPUs per arm.
 - 2026-12-23: Recorded the traces, both drafter runs and their held-out comparison.
 - 2026-12-23: Recorded the 512-prompt evaluation that ties the two drafters.
+- 2026-12-23: Added the h32 variants `ar-qkvon-chat-h32` and `sps-qkvon-chat-h32`: 32 horizons
+  with 32 anchors per row on the same chat traces, 1500 steps, two nodes of four GPUs per arm.
