@@ -113,7 +113,12 @@ class ChatTracePack:
 
 @dataclass(frozen=True)
 class ChatDraftTrain(DraftTrain):
-    """The anchored `qkvon` drafter of a chat model on its own chat traces."""
+    """The anchored `qkvon` drafter of a chat model on its own chat traces.
+
+    `loss` selects the objective: `kl` distils the teacher's full distribution, `ce` is the
+    hard-label cross-entropy on the trace tokens that the released Orthrus code uses, with
+    horizon h weighing `horizon_decay ** (h - 1)` when `horizon_decay` is set.
+    """
 
     tag: str = "chat"
     gpus: int = 4
@@ -122,8 +127,20 @@ class ChatDraftTrain(DraftTrain):
     interval: int = 250
     epochs: int = 4
     timeout_hours: float = 12.0
+    loss: str = "kl"
+    horizon_decay: float | None = None
     root: ClassVar = ROOT
     script: ClassVar = SCRIPT
+
+    def __post_init__(self):
+        if self.loss not in ("kl", "ce"):
+            raise ValueError(f"Unknown loss {self.loss}")
+        if self.horizon_decay is not None and self.loss != "ce":
+            raise ValueError("Horizon weights apply to the CE loss only")
+        if self.horizon_decay is not None and not 0 < self.horizon_decay <= 1:
+            raise ValueError("horizon_decay must lie in (0, 1]")
+        if self.batch % (self.gpus * self.group):
+            raise ValueError("The global batch must split into whole groups per rank")
 
     @property
     def checkpoint(self):

@@ -15,6 +15,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from experiments.sps_xl_onpolicy import DATA_BYTES, DraftTrain
 from workloads.adaptation.qwen_slot_orthrus import batch_rows, roles, stats
 from workloads.adaptation.slot_anchors import (
+    block_ce,
     block_kl,
     block_targets,
     cosine_schedule,
@@ -166,6 +167,8 @@ def identity(run):
         horizons=run.horizons,
         anchors=run.anchors,
         context=run.context,
+        loss=getattr(run, "loss", "kl"),
+        horizon_decay=getattr(run, "horizon_decay", None),
         data_manifest=digest(run.data_dir / "manifest.json"),
     )
 
@@ -378,8 +381,10 @@ def train(run: DraftTrain, work):
         torch.cuda.synchronize()
         began = time.monotonic()
         summed = torch.zeros((), dtype=torch.float32, device=device)
+        loss_kind = getattr(run, "loss", "kl")
+        loss_decay = getattr(run, "horizon_decay", None)
         for index in range(0, accumulation, run.group):
-            tokens, anchors, starts, positions, teacher, valid, _ = join(
+            tokens, anchors, starts, positions, teacher, valid, labels = join(
                 micro[index : index + run.group]
             )
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -392,7 +397,10 @@ def train(run: DraftTrain, work):
             )
             with sync, torch.autocast("cuda", dtype=torch.bfloat16):
                 hidden = ddp(positions, anchors, starts, real)
-                loss, _ = block_kl(hidden, reference, head, valid, run.chunk)
+                if loss_kind == "ce":
+                    loss, _ = block_ce(hidden, labels, head, valid, loss_decay)
+                else:
+                    loss, _ = block_kl(hidden, reference, head, valid, run.chunk)
                 (loss * scale).backward()
             summed += loss.detach()
             real = final = reference = None

@@ -13,10 +13,11 @@ sys.path.insert(0, src)
 from experiments.environment import PYTHON
 from experiments.xl_chat_data import ChatCorpus, XlChatData
 from experiments.xl_chat_drafter import ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
+from experiments.xl_chat_drafter_ce import XlChatDrafterCE
 from experiments.xl_chat_eval import MODELS, PROMPT_SETS, ChatExport, ChatGenerate, ChatLoops, XlChatEval
 from experiments.xl_chat_train import ChatSftTrain, XlChatTrain
 
-FAMILIES = (XlChatData, XlChatTrain, XlChatEval, XlChatDrafter)
+FAMILIES = (XlChatData, XlChatTrain, XlChatEval, XlChatDrafter, XlChatDrafterCE)
 RUNTIME_USERS = (ChatGenerate, ChatTraceShard)
 ACTIONS = {
     ChatCorpus: "prepare",

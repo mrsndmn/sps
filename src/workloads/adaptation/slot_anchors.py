@@ -267,6 +267,24 @@ def block_kl(student, teacher, weight, valid, chunk):
     return total, len(rows)
 
 
+def block_ce(student, labels, weight, valid, decay=None):
+    """Hard-label CE of the drafter on the trace tokens, over valid pairs, in one pass.
+
+    With `decay`, horizon h weighs `decay ** (h - 1)`. The returned sum is scaled so that
+    dividing it by the returned count gives the weighted mean CE per pair.
+    """
+    rows, targets = student[valid], labels[valid]
+    if not len(rows):
+        return student.float().sum() * 0.0, 0
+    logp = F.log_softmax(F.linear(rows, weight).float(), dim=-1)
+    ce = -logp.gather(1, targets[:, None]).squeeze(1)
+    if decay is None:
+        return ce.sum(), len(rows)
+    horizons = torch.arange(student.shape[2], device=student.device, dtype=torch.float32)
+    pair_weights = (decay**horizons).expand(student.shape[:3])[valid]
+    return (ce * pair_weights).sum() * (len(rows) / pair_weights.sum()), len(rows)
+
+
 @torch.no_grad()
 def horizon_metrics(student, teacher, weight, valid, chunk):
     """Per-horizon [summed KL, greedy agreements, pairs] against the frozen teacher."""
