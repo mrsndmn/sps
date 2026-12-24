@@ -61,7 +61,10 @@ and 32 horizons per row gives:
 | SPS h32 | 3.190 | 0.2647 | 3.30 | 5.17 | 0.029 | 0.932, 0.723, 0.477, 0.265, 0.164, 0.135 |
 
 On the corpus rows the h32 drafters agree in 0.106 and 0.108 of the pairs (2.2 and 2.3 tokens per
-round).
+round). The `eval` phase reproduced these AR numbers exactly; on the SPS side it scored 0.5750
+agreement and 4.81 empirical tokens per round (h8) and 0.2627 and 5.13 (h32) on the regenerated
+SPS answers, which loop in 7.6% instead of 6.6% of the prompts. The CE and horizon-weighted h32
+cells are in `experiments/xl-chat-drafter-ce.md`.
 
 # Conclusions
 
