@@ -45,3 +45,15 @@
 ## Experiment definitions
 
 **Named experiment** — A run or collective operation selected by an exact `FAMILY/NAME` key. A family defines its available phases. A phase can take options such as a checkpoint step or an evaluation workload.
+
+## Instruction tuning and loops
+
+**XL chat template** — The ChatML-style chat format of the from-scratch models with two special tokens: `<|im_start|>` (50258) and `<|im_end|>` (50259). Roles are plain text. Generation stops on `<|im_end|>`.
+
+**Chat renderer** — The module that turns a message list into token ids and an assistant mask under the XL chat template. It encodes text segments with the `gpt2` encoding of `tiktoken` and inserts the special ids directly.
+
+**Chat corpus** — The prepared instruction-tuning data of the from-scratch models: smoltalk conversations under the XL chat template, at most 2048 tokens, split by group hash into train conversations and held-out prompts.
+
+**Loop rate** — The share of greedy completions whose suffix repeats one period at least three times over at least 24 tokens. The detector measures an exact periodic suffix.
+
+**Turn-end stop rate** — The share of greedy completions that end on `<|im_end|>` before the token limit. A completion that ends on `<|endoftext|>` is counted separately.

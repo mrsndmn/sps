@@ -301,13 +301,19 @@ def test_score_needs_no_sandbox():
 
 def test_family_lists_data_and_every_arm_per_task():
     runs = family_runs("qwen3-instruct-spec-bench")
-    assert sorted(runs) == sorted(
-        [
-            ("data", "prepare"),
-            ("orthrus-weights", "prepare"),
-            *((f"{arm.name}-{task.name}", "eval") for arm in family.ARMS for task in family.TASKS),
-        ]
-    )
+    expected = [("data", "prepare"), ("orthrus-weights", "prepare")]
+    for arm in family.ARMS:
+        for task in family.TASKS:
+            shards = dict(arm.shards).get(task.name, 1)
+            if shards == 1:
+                expected.append((f"{arm.name}-{task.name}", "eval"))
+            else:
+                expected.extend(
+                    (f"{arm.name}-{task.name}-shard{index}of{shards}", "eval")
+                    for index in range(shards)
+                )
+                expected.append((f"{arm.name}-{task.name}", "merge"))
+    assert sorted(runs) == sorted(expected)
     assert [task.name for task in family.TASKS if task.executed] == ["humaneval", "mbpp"]
     assert all((REPO / run.script).is_file() for run in runs.values())
     assert family.SpecBenchEval("eagle3-8", "math500").name == "eagle3-8-math500"
@@ -317,11 +323,38 @@ def test_family_lists_data_and_every_arm_per_task():
     anchored = {}
     for arm in family.ARMS:
         if arm.method == "anchored_slots":
-            anchored.setdefault(arm.export, []).append(arm.drafts)
+            anchored.setdefault((arm.export_root, arm.export, arm.export_phase), []).append(arm.drafts)
     assert anchored == {
-        config: [8, 31] if mask == "causal" else [31]
+        ("orthrus", config, "train"): ([8, 31] if mask == "causal" else [31])
         for config, (_, mask, _) in qwen_slot_orthrus.CONFIGURATIONS.items()
+    } | {
+        ("onpolicy", "distinct_causal", "train"): [31],
+        ("onpolicy", "distinct_causal", "short"): [31],
     }
+    onpolicy = family.SpecBenchEval("slot-anchored-onpolicy-31", "gsm8k")
+    assert onpolicy.definition.export_root == "onpolicy"
+    assert (onpolicy.shards, onpolicy.shard, onpolicy.name) == (
+        4,
+        0,
+        "slot-anchored-onpolicy-31-gsm8k-shard0of4",
+    )
+    assert onpolicy.output.name == "gsm8k-shard-0-of-4"
+    assert (
+        family.SpecBenchEval("slot-anchored-onpolicy-31", "gsm8k", shard=3).name
+        == "slot-anchored-onpolicy-31-gsm8k-shard3of4"
+    )
+    assert family.SpecBenchEval("slot-anchored-onpolicy-31", "humaneval").name == (
+        "slot-anchored-onpolicy-31-humaneval"
+    )
+    merge = family.SpecBenchMerge("slot-anchored-onpolicy-31", "gsm8k")
+    assert merge.name == "slot-anchored-onpolicy-31-gsm8k" and merge.shards == 4
+    assert merge.output == merge.root / "slot-anchored-onpolicy-31" / "gsm8k"
+    short = family.SpecBenchEval("slot-anchored-onpolicy-short-31", "math500", shard=1)
+    assert short.shards == 4 and short.output.name == "math500-shard-1-of-4"
+    short_arm = family.SpecBenchEval("slot-anchored-onpolicy-short-31", "math500").definition
+    assert bench.slot_export_path(short_arm) == (
+        family.ONPOLICY_ROOT / "distinct_causal" / "short" / "model"
+    )
 
 
 def preview(*args, env=None):
@@ -471,3 +504,113 @@ def test_a_retry_of_a_finished_table_reports_what_was_stored(tmp_path, monkeypat
     (work / "summary.json").unlink()
     with pytest.raises(ValueError):
         bench.evaluate(run, work)
+
+
+def test_shard_rows_cover_the_table_once():
+    rows = list(range(1319))
+    parts = [bench.shard_rows(rows, index, 4) for index in range(4)]
+    assert [len(part) for part in parts] == [329, 330, 330, 330]
+    assert sum(parts, []) == rows
+    with pytest.raises(ValueError):
+        bench.shard_rows(rows, 4, 4)
+    assert bench.shard_rows(rows, 0, 1) == rows
+
+
+def test_merge_shards_combines_rows_and_recomputes_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(family.SpecBenchMerge, "root", tmp_path)
+    task = family.TASKS[0]
+    arm = family.Arm(
+        "merged-arm", "anchored_slots", 8, "distinct_causal", "orthrus", (("gsm8k", 2),)
+    )
+    run = replace(family.SpecBenchMerge("merged-arm", "gsm8k"), tasks=(task,), arms=(arm,))
+    rows = [dict(id="a", question="q", gold="1"), dict(id="b", question="q", gold="2")]
+    data = tmp_path / "data"
+    data.mkdir()
+    table = data / "gsm8k.jsonl"
+    table.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (data / "manifest.json").write_text(
+        json.dumps(dict(gsm8k=dict(rows=2, sha256=bench.digest(table))))
+    )
+    expected = bench.identity(run, bench.load_rows(run, "gsm8k")[1]["sha256"])
+    spec = dict(
+        num_spec_steps=2,
+        num_accepted_draft_tokens=3,
+        num_draft_tokens=8,
+        acceptance_histogram=[0, 0, 2],
+    )
+    for index, item in enumerate(
+        [
+            dict(id="a", session=0, timed=True, token_ids=[1] * 5, seconds=2.0,
+                 spec=spec, text="#### 1", finish_reason="stop"),
+            dict(id="b", session=0, timed=True, token_ids=[1] * 7, seconds=1.0,
+                 spec=spec, text="#### nope", finish_reason="stop"),
+        ]
+    ):
+        folder = tmp_path / "merged-arm" / f"gsm8k-shard-{index}-of-2"
+        folder.mkdir(parents=True)
+        bench.write_json(folder / "manifest.json", dict(expected, shard=[index, 2]))
+        (folder / "trajectories.jsonl").write_text(json.dumps(item) + "\n")
+        shard_summary = dict(
+            expected,
+            generated_this_session=1,
+            spec_counters={"vllm:spec_decode_num_drafts": 2},
+        )
+        (folder / "summary.json").write_text(json.dumps(shard_summary))
+    work = tmp_path / "merged-arm" / "gsm8k"
+    work.mkdir()
+    summary = bench.merge_shards(run, work)
+    assert summary["rows"] == 2 and summary["generated_this_session"] == 2
+    assert summary["tokens"] == 12 and summary["seconds"] == 3.0
+    assert summary["tokens_per_second"] == 4.0
+    assert summary["spec_counters"] == {"vllm:spec_decode_num_drafts": 4}
+    assert summary["accuracy"] == 0.5
+    stored = bench.stored_trajectories(work / "trajectories.jsonl")
+    assert [item["id"] for item in stored] == ["a", "b"]
+
+
+def test_sharded_preview_and_merge_launch_wiring():
+    shard = preview(
+        SCRIPT,
+        "slot-anchored-onpolicy-31",
+        "gsm8k",
+        "--shard",
+        "2",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    named = preview(
+        "scripts/run_train_jobs.py",
+        "--experiment",
+        "qwen3-instruct-spec-bench/slot-anchored-onpolicy-31-gsm8k-shard2of4",
+        "--phase",
+        "eval",
+        "--dry",
+    )
+    assert shard == named
+    command = shlex.split(shlex.split(shard["payload"]["script"])[-1])
+    assert command[command.index(SCRIPT) + 1 :] == [
+        "slot-anchored-onpolicy-31", "gsm8k", "--shard", "2", "--worker",
+    ]
+    assert shard["output_dir"].endswith("slot-anchored-onpolicy-31/gsm8k-shard-2-of-4")
+    merge = preview(
+        SCRIPT,
+        "slot-anchored-onpolicy-31",
+        "gsm8k",
+        "--merge",
+        "--dry",
+        env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE),
+    )
+    named_merge = preview(
+        "scripts/run_train_jobs.py",
+        "--experiment",
+        "qwen3-instruct-spec-bench/slot-anchored-onpolicy-31-gsm8k",
+        "--phase",
+        "merge",
+        "--dry",
+    )
+    assert merge == named_merge
+    command = shlex.split(shlex.split(merge["payload"]["script"])[-1])
+    assert command[command.index(SCRIPT) + 1 :] == [
+        "slot-anchored-onpolicy-31", "gsm8k", "--merge", "--worker",
+    ]
+    assert merge["output_dir"].endswith("slot-anchored-onpolicy-31/gsm8k")

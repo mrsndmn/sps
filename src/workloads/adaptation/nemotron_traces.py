@@ -13,7 +13,7 @@ from workloads.adaptation import nemotron_corpus as corpus
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
 RESERVED = ("<|", "<think>", "</think>")
-GENERATE_BATCH = 4096
+GENERATE_BATCH = 8000
 
 
 def _sha256(text):
@@ -169,7 +169,6 @@ def generate(shard, work):
     engine = LLM(
         model=str(shard.snapshot),
         dtype="bfloat16",
-        enforce_eager=True,
         max_model_len=shard.context,
         max_num_seqs=shard.concurrency,
         gpu_memory_utilization=0.9,
@@ -278,7 +277,7 @@ def pack(run, work):
     # as None so partition's `index >= limit` reserve routing sees the original
     # selection rank, exactly as prepare() skips rendering-failure rows.
     ordered = [
-        (domain, order, record)
+        (domain, order, slots[domain][order])
         for domain in corpus.DOMAINS
         for order in sorted(slots[domain])
         if slots[domain][order] is not None

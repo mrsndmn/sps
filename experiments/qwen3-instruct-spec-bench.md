@@ -72,18 +72,57 @@ Orthrus is the baseline to beat on this model: 3.2–5.6 times plain decoding wi
 tokens per round. EAGLE-3 stays near twice plain decoding with 2.1–3.0 tokens per round,
 and its eighth draft adds acceptance but no throughput. Accuracy is the same across arms
 within the spread of near-tie numerics, so no arm loses answers; `eagle3-8` and
-`orthrus-8` even stored streams of equal length on all four tasks.
+`orthrus-8` even stored streams of equal length on all four tasks. The anchored
+on-policy slot export reaches 3.0–4.5 times plain decoding and 5.2–7.6 tokens per round:
+the anchored loop and on-policy training close most of the fused-loop gap, while the
+first-draft acceptance is at or above Orthrus and the later drafts decay faster,
+leaving it 0.7–1.7 tokens per round behind `orthrus-31`.
 
 `orthrus-8` computes the full 32-row block, so its speed is not that of a block trained
 at eight.
 
-As served, the slot draft is 1.1–1.4 times plain decoding. Two independent losses add up:
-a round accepts 2.3–3.7 drafts where `orthrus-31` accepts 4.5–8.3, and a round costs
-59–88 ms against its 37. Both come from the serving path rather than from the trained
-weights. The proposer takes its drafts from the slot group of the token before the pending
-one, so every draft is predicted without the newest token, and the forward computes slot
-rows for every input token, 1,056 rows per round of which one group is used. The other
-three configurations have not been served.
+As served, the old fused slot draft is 1.1–1.4 times plain decoding. Two independent
+losses add up: a round accepts 2.3–3.7 drafts where `orthrus-31` accepts 4.5–8.3, and a
+round costs 59–88 ms against its 37. Both come from the serving path rather than from the
+trained weights. The proposer takes its drafts from the slot group of the token before the
+pending one, so every draft is predicted without the newest token, and the forward
+computes slot rows for every input token, 1,056 rows per round of which one group is
+used. The other three configurations have not been served.
+
+The full equal-compute on-policy `distinct_causal` export, served by the anchored
+two-pass loop at thirty-one drafts (`slot-anchored-onpolicy-31`, commit `f8fc015`; GSM8K
+and MATH-500 were run as four row shards each and merged, HumanEval and MBPP as single
+jobs; one A100, single request, greedy):
+
+| Task | tok/s | Ratio to plain | Tokens per round | Accepted drafts per round | Draft acceptance rate | Accuracy |
+|---|---|---|---|---|---|---|
+| GSM8K | 147.4 | 3.26 | 5.54 | 4.56 | 0.147 | 0.3336 |
+| MATH-500 | 203.8 | 4.51 | 7.62 | 6.64 | 0.214 | 0.6460 |
+| HumanEval | 189.6 | 4.13 | 7.19 | 6.20 | 0.200 | — |
+| MBPP | 137.1 | 2.95 | 5.21 | 4.23 | 0.136 | — |
+
+Conditional acceptance starts at 0.950, 0.954, 0.962 and 0.951 on the four tasks (above
+`orthrus-31`'s 0.920–0.949) and falls to 0.806, 0.854, 0.886 and 0.827 at the second
+draft (below its 0.835–0.899). Accuracy matches plain and Orthrus within string
+scoring: GSM8K 440/1319 (0.3336, same as `orthrus-31`, plain 0.3237); MATH-500 323/500
+(0.646, same as `orthrus-31`, plain 0.650). `capped_rate` is 0.0045, 0.108, 0.0 and
+0.002.
+
+The 300-step short on-policy export, served identically (`slot-anchored-onpolicy-short-31`,
+commit `c743ec5`; same four-row shard setup on long tasks):
+
+| Task | tok/s | Ratio to plain | Tokens per round | Accepted drafts per round | Cond. acceptance draft 1 → 2 | Accuracy |
+|---|---|---|---|---|---|---|
+| GSM8K | 99.4 | 2.20 | 3.75 | 2.75 | 0.954 → 0.760 | 0.3336 |
+| MATH-500 | 109.6 | 2.43 | 4.23 | 3.24 | 0.962 → 0.797 | 0.6460 |
+| HumanEval | 103.4 | 2.25 | 4.02 | 3.03 | 0.972 → 0.828 | — |
+| MBPP | 86.5 | 1.86 | 3.42 | 2.40 | 0.949 → 0.740 | — |
+
+The short budget keeps the first draft acceptance near the full model (0.949–0.972)
+but leaves the later drafts much weaker: 3.4–4.2 tokens per round against 5.2–7.6,
+so 1.9–2.4 times plain decoding against 3.0–4.5. The full budget moves every task
+up (GSM8K 5.54, MATH-500 7.62, HumanEval 7.19, MBPP 5.21 tokens per round). Accuracy
+is unchanged (0.3336 and 0.6460).
 
 # Changelog
 
@@ -145,3 +184,13 @@ three configurations have not been served.
   their own runtime. The published `slot-distinct_causal-31` results above stay as the
   record of that loop. The staged copy of an export now remembers which export it serves
   and is rebuilt when another one is staged into the same place.
+- 2026-12-15: Added the `slot-anchored-onpolicy-31` arm serving the on-policy
+  `distinct_causal` export, and row sharding for long tasks: GSM8K and MATH-500 run as
+  four single-GPU shard jobs whose trajectories are merged into the usual full summary;
+  HumanEval and MBPP remain single jobs.
+- 2026-12-15: Recorded the `slot-anchored-onpolicy-31` benchmark on all four tasks and
+  its comparison with `orthrus-31` and plain decoding.
+- 2026-12-16: Added `slot-anchored-onpolicy-short-31`, serving the short on-policy
+  checkpoint with the same four shards on long tasks.
+- 2026-12-16: Recorded the short on-policy benchmark on all four tasks beside the full
+  on-policy run.

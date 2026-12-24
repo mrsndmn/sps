@@ -5,6 +5,7 @@ import json
 import os
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -37,13 +38,31 @@ from workloads.adaptation.slot_anchors import (
 from workloads.evaluation.paper_benchmarks import digest, write_json
 
 
+def corpus_at(root, split, context):
+    """Packed rows and assistant masks of one split under an arbitrary data root."""
+    tokens = np.memmap(Path(root) / f"{split}.bin", mode="r", dtype=np.uint32)
+    assistant = np.memmap(Path(root) / f"{split}.mask.bin", mode="r", dtype=np.uint8)
+    if len(tokens) != len(assistant) or len(tokens) % context:
+        raise ValueError(f"Unexpected {split} corpus lengths")
+    return tokens.reshape(-1, context), assistant.reshape(-1, context)
+
+
 def corpus(run, split):
     """Packed rows and assistant masks of one split."""
-    tokens = np.memmap(run.data / f"{split}.bin", mode="r", dtype=np.uint32)
-    assistant = np.memmap(run.data / f"{split}.mask.bin", mode="r", dtype=np.uint8)
-    if len(tokens) != len(assistant) or len(tokens) % run.context:
-        raise ValueError(f"Unexpected {split} corpus lengths")
-    return tokens.reshape(-1, run.context), assistant.reshape(-1, run.context)
+    return corpus_at(run.data, split, run.context)
+
+
+def evaluation_sets(run):
+    """Named corpus roots scored on validation and held-out test rows."""
+    sets = getattr(run, "evaluation_sets", None)
+    return tuple(sets) if sets else (("own", run.data),)
+
+
+def scores_record(scores):
+    """Keep the historical flat record for one own-data set; name every other set."""
+    if len(scores) == 1 and "own" in scores:
+        return scores["own"]
+    return dict(sets=scores)
 
 
 def verify_data(run):
@@ -175,8 +194,41 @@ def validate(model, rows, assistant, run, device):
     )
 
 
+@torch.no_grad()
+def evaluate_checkpoint(run, work):
+    """Score a slots-only checkpoint on every evaluation set and split."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(0)
+    model = load_model(run, device).eval()
+    state = torch.load(run.checkpoint, map_location="cpu", weights_only=True)
+    names = dict(model.named_parameters())
+    trainable = {n for n, p in names.items() if p.requires_grad}
+    if set(state["trainable"]) != trainable or state["run"]["config"] != run.config:
+        raise RuntimeError("Unexpected checkpoint for evaluation")
+    with torch.no_grad():
+        for name, value in state["trainable"].items():
+            names[name].copy_(value)
+    results = {}
+    for set_name, root in evaluation_sets(run):
+        for split in ("val", "test"):
+            rows, assistant = (
+                part[: run.val_rows] for part in corpus_at(root, split, run.context)
+            )
+            results[f"{set_name}-{split}"] = validate(
+                model, rows, assistant, run, device
+            )
+    report = dict(
+        config=run.config,
+        checkpoint=str(run.checkpoint),
+        step=state["step"],
+        sets=results,
+    )
+    write_json(Path(work) / "heldout.json", report)
+    return report
+
+
 def identity(run):
-    return dict(
+    record = dict(
         config=run.config,
         horizons=run.horizons,
         anchors=run.anchors,
@@ -190,6 +242,11 @@ def identity(run):
         backend=run.backend,
         data=list(run.data_sha),
     )
+    if getattr(run, "evaluation_sets", None):
+        record["evaluation_sets"] = [
+            (name, str(root)) for name, root in run.evaluation_sets
+        ]
+    return record
 
 
 def save(path, model, optimizer, step, run):
@@ -273,8 +330,14 @@ def train(run, work):
     rows, assistant = corpus(run, "train")
     if run.batch > len(rows) or run.steps * run.batch > run.epochs * len(rows):
         raise ValueError("Training range exceeds the corpus epoch budget")
-    val_rows, val_assistant = (part[: run.val_rows] for part in corpus(run, "val"))
-    test_rows, test_assistant = (part[: run.val_rows] for part in corpus(run, "test"))
+    val_sets = {
+        name: tuple(part[: run.val_rows] for part in corpus_at(root, "val", run.context))
+        for name, root in evaluation_sets(run)
+    }
+    test_sets = {
+        name: tuple(part[: run.val_rows] for part in corpus_at(root, "test", run.context))
+        for name, root in evaluation_sets(run)
+    }
     model = load_model(run, device).eval()
     head = model.backbone.lm_head.weight
     names = dict(model.named_parameters())
@@ -363,7 +426,11 @@ def train(run, work):
             if rank == 0:
                 if drifted := real_path_drift(model, pristine):
                     raise RuntimeError(f"Real path drifted during training: {drifted[:3]}")
-                score = validate(model, val_rows, val_assistant, run, device)
+                scores = {
+                    name: validate(model, eval_rows, eval_assistant, run, device)
+                    for name, (eval_rows, eval_assistant) in val_sets.items()
+                }
+                score = scores_record(scores)
                 save(work / "latest.pt", model, optimizer, step + 1, run)
                 with (work / "metrics.jsonl").open("a") as stream:
                     stream.write(json.dumps(dict(step=step + 1, **score)) + "\n")
@@ -397,7 +464,11 @@ def train(run, work):
             # A resume at the last step skips the milestone that writes final.pt.
             save(work / "final.pt", model, optimizer, run.steps, run)
         link_alias(work / "final.pt", work / "latest.pt")
-        final = validate(model, test_rows, test_assistant, run, device)
+        test_scores = {
+            name: validate(model, eval_rows, eval_assistant, run, device)
+            for name, (eval_rows, eval_assistant) in test_sets.items()
+        }
+        final = scores_record(test_scores)
         write_json(work / "heldout.json", final)
         export(
             model,
