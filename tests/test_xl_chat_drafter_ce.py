@@ -63,14 +63,18 @@ def test_block_ce_without_valid_pairs_joins_the_all_reduce():
 
 def test_ce_family_lists_four_h32_cells_on_two_nodes():
     configs = XlChatDrafterCE.experiment_configs()
-    assert [run.name for run in configs] == ["ar-qkvon-chat-h32-ce", "sps-qkvon-chat-h32-ce", "ar-qkvon-chat-h32-cew", "sps-qkvon-chat-h32-cew"]
+    assert [run.name for run in configs] == ["ar-qkvon-chat-h32-ce", "sps-qkvon-chat-h32-ce", "ar-qkvon-chat-h32-cew", "sps-qkvon-chat-h32-cew", *[f"eval-{variant}-qkvon-chat-h32-{cell}" for cell in ("ce", "cew") for variant in ("ar", "sps")]]
     assert set(family_runs("xl-chat-drafter-ce")) == {(run.name, run.phase) for run in configs}
     assert not {run.name for run in configs} & {run.name for run in XlChatDrafter.experiment_configs()}
     for run in configs:
-        assert (run.horizons, run.anchors, run.steps, run.batch, run.gpus, run.nodes, run.loss) == (32, 32, 1500, 64, 8, 2, "ce")
+        if run.phase == "train":
+            assert (run.horizons, run.anchors, run.steps, run.batch, run.gpus, run.nodes, run.loss) == (32, 32, 1500, 64, 8, 2, "ce")
+            assert run.output == run.root / "draft" / run.name / "train"
+        else:
+            assert (run.horizons, run.anchors, run.gpus, run.nodes, run.phase) == (32, 16, 1, 1, "eval")
+            assert run.output == run.root / "draft" / run.train_name / "eval512" and run.name == "eval-" + run.train_name
         assert run.horizon_decay == (0.8 if run.variant.endswith("cew") else None)
         assert run.checkpoint == run.root / "sft" / run.arm / "train" / "final.pt"
-        assert run.output == run.root / "draft" / run.name / "train"
         assert identity(run)["loss"] == "ce" and identity(run)["horizon_decay"] == run.horizon_decay
     assert identity(ChatDraftTrain("ar"))["loss"] == "kl"
     with pytest.raises(ValueError):
@@ -92,3 +96,31 @@ def test_ce_previews_match_the_named_launcher_on_eight_gpus():
         command = shlex.split(shlex.split(payload["script"])[-1])
         worker_args = command[command.index("scripts/adaptation/xl_chat_sft.py") + 1 :]
         assert worker_args == [name, "train", "--worker", "train"]
+
+
+def test_evaluation_rows_mask_the_answer_and_pad_with_end_of_text():
+    from data.chat_template import EOS_ID, encode_prompt, encoding
+    from workloads.evaluation.xl_chat_draft_eval import evaluation_rows
+
+    enc = encoding()
+    prompts = [dict(index=0, messages=[dict(role="user", content="Hello there")]), dict(index=1, messages=[dict(role="user", content="Second one")])]
+    answers = {0: dict(index=0, prompt_tokens=len(encode_prompt(prompts[0]["messages"], enc)), generated_ids=[11, 12, 50259]), 1: dict(index=1, prompt_tokens=len(encode_prompt(prompts[1]["messages"], enc)), generated_ids=[13])}
+    rows, masks, stats = evaluation_rows(prompts, answers, enc, 64)
+    assert rows.shape == masks.shape == (2, 64) and stats["records"] == 2
+    prompt_ids = encode_prompt(prompts[0]["messages"], enc)
+    first = rows[0].tolist()
+    assert first[: len(prompt_ids)] == prompt_ids and not any(masks[0].tolist()[: len(prompt_ids)])
+    assert first[len(prompt_ids): len(prompt_ids) + 3] == answers[0]["generated_ids"] and masks[0].tolist()[len(prompt_ids): len(prompt_ids) + 3] == [1, 1, 1]
+    assert first[len(prompt_ids) + 3 :] == [EOS_ID] * (64 - len(prompt_ids) - 3) and not any(masks[0].tolist()[len(prompt_ids) + 3 :])
+    answers[0]["prompt_tokens"] += 1
+    with pytest.raises(ValueError):
+        evaluation_rows(prompts, answers, enc, 64)
+
+
+def test_eval_preview_uses_one_gpu_and_the_project_python():
+    native = preview("scripts/adaptation/xl_chat_sft.py", "eval-ar-qkvon-chat-h32-cew", "eval", "--dry", env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE))
+    named = preview("scripts/run_train_jobs.py", "--experiment", "xl-chat-drafter-ce/eval-ar-qkvon-chat-h32-cew", "--phase", "eval", "--dry")
+    assert native == named and native["payload"]["instance_type"] == "a100.1gpu"
+    command = shlex.split(shlex.split(native["payload"]["script"])[-1])
+    assert command[0].endswith("/.venv/bin/python")
+    assert command[command.index("scripts/adaptation/xl_chat_sft.py") + 1 :] == ["eval-ar-qkvon-chat-h32-cew", "eval", "--worker", "eval"]

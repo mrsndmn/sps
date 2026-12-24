@@ -1,7 +1,7 @@
 """The h32 chat drafters trained with the hard-label cross-entropy of the Orthrus code."""
 
 from experiments.launch import Launch
-from experiments.xl_chat_drafter import ARMS, ChatDraftTrain
+from experiments.xl_chat_drafter import ARMS, ChatDraftTrain, eval_cells
 from experiments.xl_chat_data import SUITE
 
 HORIZONS = 32
@@ -22,6 +22,8 @@ class XlChatDrafterCE:
                 ChatDraftTrain(arm, variant="h32-cew", horizons=HORIZONS, anchors=ANCHORS, gpus=GPUS, nodes=NODES, loss="ce", horizon_decay=DECAY)
                 for arm in ARMS
             ),
+            *(cell for arm in ARMS for cell in eval_cells(arm, ("h32-ce",), loss="ce")),
+            *(cell for arm in ARMS for cell in eval_cells(arm, ("h32-cew",), loss="ce", horizon_decay=DECAY)),
         ]
 
     @classmethod

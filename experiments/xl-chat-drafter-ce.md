@@ -47,3 +47,5 @@ from 5.3 to 6.0 (SPS) at the same pair budget. The arms stay level across all th
   horizon weights) and the family with its four h32 cells. No job launched.
 - 2026-12-24: Launched the four cells on two nodes of four GPUs each; two SPS jobs died at
   start on a full artifacts volume and were relaunched. Recorded the held-out results.
+- 2026-12-24: Added `eval` cells for the four CE drafters (the `eval` phase of
+  `experiments/xl-chat-drafter.md`).

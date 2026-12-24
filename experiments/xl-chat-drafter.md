@@ -91,3 +91,6 @@ is the better operating point.
 - 2026-12-23: Added the h32 variants `ar-qkvon-chat-h32` and `sps-qkvon-chat-h32`: 32 horizons
   with 32 anchors per row on the same chat traces, 1500 steps, two nodes of four GPUs per arm.
 - 2026-12-23: Recorded both h32 runs and their 512-prompt evaluation.
+- 2026-12-24: Added the `eval` phase (`ChatDraftEval`, one GPU): a trained drafter scored on its
+  model's answers to the 512 held-out chat prompts, 64 anchors for eight horizons and 16 for
+  thirty-two; replaces the scratch script used for the earlier 512-prompt numbers.

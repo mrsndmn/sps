@@ -258,12 +258,12 @@ def test_out_of_distribution_prompts_must_fit_the_generation_budget():
 
 
 def test_drafter_family_lists_traces_packs_and_trainings():
-    from experiments.xl_chat_drafter import ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
+    from experiments.xl_chat_drafter import ChatDraftEval, ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
     from workloads.data import xl_chat_traces as worker
 
     configs = XlChatDrafter.experiment_configs()
-    assert [type(run) for run in configs] == [ChatTracePrompts, *([ChatTraceShard] * 16), ChatTracePack, ChatTracePack, *([ChatDraftTrain] * 4)]
-    assert [run.name for run in configs] == ["select", *[f"trace-{variant}-{index}" for variant in ("ar", "sps") for index in range(8)], "pack-ar", "pack-sps", "ar-qkvon-chat", "sps-qkvon-chat", "ar-qkvon-chat-h32", "sps-qkvon-chat-h32"]
+    assert [type(run) for run in configs] == [ChatTracePrompts, *([ChatTraceShard] * 16), ChatTracePack, ChatTracePack, *([ChatDraftTrain] * 4), *([ChatDraftEval] * 4)]
+    assert [run.name for run in configs] == ["select", *[f"trace-{variant}-{index}" for variant in ("ar", "sps") for index in range(8)], "pack-ar", "pack-sps", "ar-qkvon-chat", "sps-qkvon-chat", "ar-qkvon-chat-h32", "sps-qkvon-chat-h32", *[f"eval-{variant}-qkvon-chat{suffix}" for variant in ("ar", "sps") for suffix in ("", "-h32")]]
     assert set(family_runs("xl-chat-drafter")) == {(run.name, run.phase) for run in configs}
     assert all((REPO / run.script).is_file() for run in configs)
     select = configs[0]
@@ -298,6 +298,15 @@ def test_drafter_family_lists_traces_packs_and_trainings():
     ]
     train = runs["sps-qkvon-chat", "train"]
     assert cli.requirements(train, runs) == [(train.data_dir, "manifest.json"), (train.checkpoint.parent, "final.pt")]
+    evaluation = runs["eval-ar-qkvon-chat-h32", "eval"]
+    assert cli.requirements(evaluation, runs) == [
+        (evaluation.prompts_file.parent, "prompts.jsonl"), (evaluation.generations, "done.json"),
+        (evaluation.draft.parent, "final.pt"), (evaluation.checkpoint.parent, "final.pt"),
+    ]
+    assert evaluation.draft == evaluation.root / "draft" / "ar-qkvon-chat-h32" / "train" / "final.pt"
+    assert evaluation.output == evaluation.root / "draft" / "ar-qkvon-chat-h32" / "eval512"
+    assert (evaluation.anchors, evaluation.horizons, evaluation.gpus) == (16, 32, 1)
+    assert (runs["eval-sps-qkvon-chat", "eval"].anchors, runs["eval-sps-qkvon-chat", "eval"].horizons) == (64, 8)
 
 
 def test_drafter_previews_match_the_named_launcher():

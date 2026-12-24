@@ -12,7 +12,7 @@ src = str(Path(__file__).resolve().parents[2] / "src")
 sys.path.insert(0, src)
 from experiments.environment import PYTHON
 from experiments.xl_chat_data import ChatCorpus, XlChatData
-from experiments.xl_chat_drafter import ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
+from experiments.xl_chat_drafter import ChatDraftEval, ChatDraftTrain, ChatTracePack, ChatTracePrompts, ChatTraceShard, XlChatDrafter
 from experiments.xl_chat_drafter_ce import XlChatDrafterCE
 from experiments.xl_chat_eval import MODELS, PROMPT_SETS, ChatExport, ChatGenerate, ChatLoops, XlChatEval
 from experiments.xl_chat_train import ChatSftTrain, XlChatTrain
@@ -29,6 +29,7 @@ ACTIONS = {
     ChatTraceShard: "trace",
     ChatTracePack: "pack",
     ChatDraftTrain: "train",
+    ChatDraftEval: "eval",
 }
 
 
@@ -73,6 +74,13 @@ def requirements(run, runs):
             (run.prompts_file.parent, run.prompts_file.name),
             *((shard, "done.json") for shard in run.shard_outputs),
         ]
+    if isinstance(run, ChatDraftEval):
+        return [
+            (run.prompts_file.parent, run.prompts_file.name),
+            (run.generations, "done.json"),
+            (run.draft.parent, run.draft.name),
+            (run.checkpoint.parent, run.checkpoint.name),
+        ]
     return [(run.data_dir, "manifest.json"), (run.checkpoint.parent, run.checkpoint.name)]
 
 
@@ -80,7 +88,7 @@ def launch_body(run, stage):
     from orchestration import mlspace_launch as jobs
     from experiments.job_payload import training_payload
 
-    if isinstance(run, (ChatSftTrain, ChatDraftTrain)):
+    if isinstance(run, (ChatSftTrain, ChatDraftTrain)) and not isinstance(run, ChatDraftEval):
         return training_payload(jobs, run, stage, "xl-chat")
     body = jobs.payload(
         "train", run.name, stage, "d.tarasov", "mrsndmn", training_gpus=run.gpus
@@ -100,7 +108,7 @@ def main():
     parser.add_argument("name")
     parser.add_argument("phase")
     parser.add_argument("--dry", action="store_true")
-    parser.add_argument("--worker", choices=["prepare", "train", "export", "generate", "loops", "select", "trace", "pack"])
+    parser.add_argument("--worker", choices=["prepare", "train", "export", "generate", "loops", "select", "trace", "pack", "eval"])
     args = parser.parse_args()
     runs = {(run.name, run.phase): run for run in all_runs()}
     run = runs.get((args.name, args.phase))
@@ -122,6 +130,10 @@ def main():
             from workloads.adaptation.xl_chat_train import train
 
             return train(run, work)
+        if isinstance(run, ChatDraftEval):
+            from workloads.evaluation.xl_chat_draft_eval import evaluate
+
+            return evaluate(run, work)
         if isinstance(run, ChatDraftTrain):
             from workloads.adaptation.sps_xl_onpolicy_train import train
 

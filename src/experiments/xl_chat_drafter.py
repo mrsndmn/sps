@@ -147,6 +147,56 @@ class ChatDraftTrain(DraftTrain):
         return self.root / "sft" / self.arm / "train" / "final.pt"
 
 
+@dataclass(frozen=True)
+class ChatDraftEval(ChatDraftTrain):
+    """A trained chat drafter scored on its model's answers to the 512 held-out chat prompts.
+
+    The anchors per row keep the pair budget of the training cells: 64 for eight horizons,
+    16 for thirty-two.
+    """
+
+    phase: str = "eval"
+    gpus: int = 1
+    nodes: int = 1
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.phase != "eval" or self.anchors * self.horizons != 512:
+            raise ValueError("An evaluation scores 512 anchor-horizon pairs per row on one GPU")
+
+    @property
+    def name(self):
+        return f"eval-{self.arm}-{self.trainable}-chat{'-' + self.variant if self.variant else ''}"
+
+    @property
+    def train_name(self):
+        return f"{self.arm}-{self.trainable}-chat{'-' + self.variant if self.variant else ''}"
+
+    @property
+    def draft(self):
+        return self.root / "draft" / self.train_name / "train" / "final.pt"
+
+    @property
+    def prompts_file(self):
+        return self.root / "data" / "prompts.jsonl"
+
+    @property
+    def generations(self):
+        return self.root / "generations" / f"sft-{self.arm}" / "smoltalk"
+
+    @property
+    def output(self):
+        return self.root / "draft" / self.train_name / "eval512"
+
+
+def eval_cells(arm, variants, **objective):
+    """Evaluation cells that carry their training cells' objective for the record."""
+    return [
+        ChatDraftEval(arm, variant=variant, horizons=32, anchors=16, **objective) if variant else ChatDraftEval(arm, anchors=64)
+        for variant in variants
+    ]
+
+
 class XlChatDrafter:
     @classmethod
     def experiment_configs(cls):
@@ -158,6 +208,7 @@ class XlChatDrafter:
             # 32 horizons with 32 anchors keep the pair budget and attention shape of the h8 run;
             # the wider drafter runs on two nodes of four GPUs.
             *(ChatDraftTrain(arm, variant="h32", horizons=32, anchors=32, gpus=8, nodes=2) for arm in ARMS),
+            *(cell for arm in ARMS for cell in eval_cells(arm, ("", "h32"))),
         ]
 
     @classmethod
