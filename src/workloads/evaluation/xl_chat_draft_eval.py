@@ -29,7 +29,8 @@ def evaluation_rows(prompts, answer_by_index, enc, context):
         generated = answer["generated_ids"]
         full = (prompt_ids + generated)[: context - 1]
         rows[index, : len(full)] = full
-        masks[index, : len(full)] = [0] * len(prompt_ids) + [1] * len(generated)
+        # A full-length answer is cut with its row; the mask follows the same cut.
+        masks[index, : len(full)] = ([0] * len(prompt_ids) + [1] * len(generated))[: len(full)]
         metrics.append(record_metrics(generated))
     return rows, masks, summarize(metrics)
 

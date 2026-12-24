@@ -117,6 +117,20 @@ def test_evaluation_rows_mask_the_answer_and_pad_with_end_of_text():
         evaluation_rows(prompts, answers, enc, 64)
 
 
+def test_evaluation_rows_cut_a_full_length_answer_with_its_mask():
+    from data.chat_template import EOS_ID, encode_prompt, encoding
+    from workloads.evaluation.xl_chat_draft_eval import evaluation_rows
+
+    enc = encoding()
+    prompt = dict(index=0, messages=[dict(role="user", content="word " * 60)])
+    prompt_tokens = len(encode_prompt(prompt["messages"], enc))
+    answers = {0: dict(index=0, prompt_tokens=prompt_tokens, generated_ids=list(range(100, 100 + 200)))}
+    rows, masks, _ = evaluation_rows([prompt], answers, enc, 96)
+    assert rows.shape == (1, 96)
+    assert masks[0].tolist() == [0] * prompt_tokens + [1] * (95 - prompt_tokens) + [0]
+    assert rows[0, 95] == EOS_ID and rows[0, prompt_tokens:95].tolist() == answers[0]["generated_ids"][: 95 - prompt_tokens]
+
+
 def test_eval_preview_uses_one_gpu_and_the_project_python():
     native = preview("scripts/adaptation/xl_chat_sft.py", "eval-ar-qkvon-chat-h32-cew", "eval", "--dry", env=dict(os.environ, SPS_EXPERIMENT_SUITE=SUITE))
     named = preview("scripts/run_train_jobs.py", "--experiment", "xl-chat-drafter-ce/eval-ar-qkvon-chat-h32-cew", "--phase", "eval", "--dry")
